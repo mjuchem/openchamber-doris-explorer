@@ -1,6 +1,37 @@
 # Connection guide
 
-Database Explorer uses one DSN per connection. Choose the matching database type in **Add connection**, enter a display name, paste the DSN, and click **Test and add**. A connection is saved only after the database responds successfully.
+Doris Explorer uses one DSN per connection. Choose the matching database type in **Add connection**, enter a display name, paste the DSN, and click **Test and add**. A connection is saved only after the database responds successfully.
+
+## Apache Doris
+
+Connect to the frontend's MySQL protocol port (default `9030`), not the HTTP port.
+Both `doris://` and `mysql://` select the Doris driver when you choose **Apache Doris**.
+
+```text
+doris://reader:password@fe.example.com:9030
+doris://reader:password@fe.example.com:9030/analytics?ssl=true
+```
+
+The optional path selects a database in the internal catalog. Omit it if you
+only use external catalogs. Use `?ssl=true` for TLS with certificate and
+hostname verification. TLS is off by default. Other URL options are rejected.
+
+Use a read-only account that can list catalogs and databases and inspect the
+objects you need. The service opens a new connection for each request, so
+session settings do not carry over. Select a catalog in the tree and open
+a table to choose the SQL console's database. Switching catalogs closes the
+open table tabs. To reference a different database, qualify the table name.
+
+The console accepts a single SELECT, WITH, SHOW, DESC, DESCRIBE or EXPLAIN.
+Comments and backslash escapes are not supported. The syntax check is
+conservative and may reject valid queries. Permissions on the Doris server
+are the access boundary. The console displays at most 200 rows; add an
+explicit LIMIT to avoid requesting unnecessary data from the server.
+
+Search and autocomplete use loaded objects. If a materialized view appears as
+a table, check whether the server exposes its type through `SHOW FULL TABLES`
+or the account can query `mvs()`. Partition inspection is available for
+internal tables and displays up to 500 entries.
 
 ## PostgreSQL
 
@@ -60,11 +91,11 @@ Usernames and passwords are URI components. Encode reserved characters such as `
 Connection strings and SQL history are stored in:
 
 ```text
-~/.config/openchamber/db-connect/
+~/.config/openchamber/doris-explorer/
 ```
 
 - `connections.json` contains saved connection definitions, including DSNs.
-- `history.json` contains PostgreSQL SQL history.
+- `history.json` contains recent Doris and PostgreSQL statements across connections.
 - `OPENCHAMBER_DB_DATA_DIR` overrides this directory.
 
 DSNs are not encrypted by the extension. Restrict access to this directory, use least-privilege database accounts, and do not paste production credentials into screenshots, issues, or pull requests.

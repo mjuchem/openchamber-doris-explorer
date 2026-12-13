@@ -1,16 +1,17 @@
-// DB Connect service: localhost HTTP bridge to PostgreSQL, MongoDB and Redis.
+// Doris Explorer service: localhost HTTP bridge to the database drivers.
 // Spawned by OpenChamber with OPENCHAMBER_SERVICE_PORT and OPENCHAMBER_SERVICE_TOKEN.
 import http from "node:http";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import * as db from "./db.js";
+import * as doris from "./doris.js";
 import * as mongo from "./mongo.js";
 import * as redis from "./redis.js";
 
 const PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT ?? 0);
 const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? "";
-const DATA_DIR = process.env.OPENCHAMBER_DB_DATA_DIR ?? join(homedir(), ".config", "openchamber", "db-connect");
+const DATA_DIR = process.env.OPENCHAMBER_DB_DATA_DIR ?? join(homedir(), ".config", "openchamber", "doris-explorer");
 const CONNECTIONS_FILE = join(DATA_DIR, "connections.json");
 const HISTORY_FILE = join(DATA_DIR, "history.json");
 const HISTORY_LIMIT = 50;
@@ -30,7 +31,7 @@ function loadJson(file, fallback) {
 
 function saveJson(file, value) {
   try {
-    writeFileSync(file, JSON.stringify(value, null, 2) + "\n", "utf8");
+    writeFileSync(file, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
   } catch (error) {
     console.error("save failed:", error?.message ?? error);
   }
@@ -57,11 +58,12 @@ function slug(name) {
 }
 
 const PROTOCOLS = {
+  doris: ["doris:", "mysql:"],
   postgres: ["postgres:", "postgresql:"],
   mongodb: ["mongodb:", "mongodb+srv:"],
   redis: ["redis:", "rediss:"],
 };
-const DEFAULT_PORTS = { postgres: "5432", mongodb: "27017", redis: "6379" };
+const DEFAULT_PORTS = { doris: "9030", postgres: "5432", mongodb: "27017", redis: "6379" };
 
 function connectionKind(c) {
   if (PROTOCOLS[c?.kind]) return c.kind;
@@ -100,7 +102,7 @@ function connectionMeta(c) {
 }
 
 function assertDsn(kind, dsn) {
-  if (!PROTOCOLS[kind]) throw new Error("Select PostgreSQL, MongoDB, or Redis.");
+  if (!Object.hasOwn(PROTOCOLS, kind)) throw new Error("Select a database engine.");
   let url;
   try {
     url = new URL(dsn);
@@ -136,6 +138,7 @@ function redisFor(id) {
 }
 
 async function probeConnection(kind, dsn) {
+  if (kind === "doris") return doris.introspect(dsn);
   const handle = kind === "postgres" ? db.open(dsn) : kind === "mongodb" ? mongo.open(dsn) : redis.open(dsn);
   try {
     if (kind === "postgres") await db.ping(handle);
@@ -177,7 +180,7 @@ function remember(sql, kind) {
 
 // ---------- init ----------
 
-mkdirSync(DATA_DIR, { recursive: true });
+mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 const storedConns = loadJson(CONNECTIONS_FILE, null);
 connections = Array.isArray(storedConns?.list)
   ? storedConns.list.filter((c) => c && c.id && c.dsn)
@@ -274,10 +277,17 @@ async function handle(req, res, url, body) {
     return timed({ ok: true });
   }
 
+  if (path === "/doris/tables" && req.method === "GET") {
+    const c = connectionFor(q.get("connection"));
+    if (connectionKind(c) !== "doris") return fail(res, 400, "Select Apache Doris.");
+    return timed({ tables: await doris.tables(c.dsn, q.get("catalog"), q.get("schema")) });
+  }
+
   if (path === "/introspect" && req.method === "GET") {
     const id = q.get("connection") ?? undefined;
     const c = connectionFor(id);
     const kind = connectionKind(c);
+    if (kind === "doris") return timed(await doris.introspect(c.dsn, q.get("catalog")));
     if (kind === "mongodb") return timed({ schemas: await mongo.introspect(mongoFor(id), connectionMeta(c).database) });
     if (kind === "redis") return timed({ schemas: await redis.introspect(redisFor(id), connectionMeta(c).database) });
     return timed({ schemas: await db.introspect(poolFor(id)) });
@@ -299,6 +309,7 @@ async function handle(req, res, url, body) {
       desc: q.get("desc") === "1" || q.get("desc") === "true",
       filter: filterCol ? { col: filterCol, op: q.get("filterOp") || "eq", val: q.get("filterVal") ?? "" } : undefined,
     };
+    if (kind === "doris") return timed(await doris.readTable(c.dsn, q.get("catalog"), options));
     if (kind === "mongodb") return timed(await mongo.readCollection(mongoFor(id), options));
     if (kind === "redis") return timed(await redis.readKeys(redisFor(id), options));
     return timed(await db.readTable(poolFor(id), options));
@@ -360,8 +371,11 @@ async function handle(req, res, url, body) {
   if (path === "/query" && req.method === "POST") {
     const { connection, sql: query, limit } = body ?? {};
     if (noQuery(query)) return fail(res, 400, "SQL query cannot be empty.");
-    const pool = poolFor(connection);
-    const result = await db.readOnlyQuery(pool, String(query), Math.max(1, Math.min(500, int(limit, 100))));
+    const c = connectionFor(connection);
+    const size = Math.max(1, Math.min(500, Math.trunc(int(limit, 100))));
+    const result = connectionKind(c) === "doris"
+      ? await doris.query(c.dsn, body.catalog, body.schema, String(query), size)
+      : await db.readOnlyQuery(poolFor(connection), String(query), size);
     remember(query, "query");
     return timed(result);
   }
@@ -471,7 +485,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`db-connect service on 127.0.0.1:${server.address().port}`);
+  console.log(`Doris Explorer service on 127.0.0.1:${server.address().port}`);
 });
 
 const shutdown = async () => {

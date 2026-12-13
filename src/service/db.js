@@ -1,4 +1,4 @@
-// PostgreSQL data layer for the DB Connect service.
+// PostgreSQL data layer for Doris Explorer.
 // Read-only queries run inside `begin read only` with a statement timeout;
 // identifiers are escaped manually and values always go through parameters.
 import postgres from "postgres";

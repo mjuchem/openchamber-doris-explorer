@@ -64,9 +64,170 @@
   // node_modules/@openchamber/sdk/dist/workspace.js
   var GUEST_STORAGE_KEY_MAX = 128;
   var GUEST_STORAGE_VALUE_BYTES = 65536;
+  // node_modules/@openchamber/sdk/dist/knowledge.js
+  var GUEST_KNOWLEDGE_ID_MAX = 1024;
   // node_modules/@openchamber/sdk/dist/shells.js
   var GUEST_SHELL_ID_MAX = 128;
   var GUEST_SHELL_OUTPUT_TAIL_MAX = 65536;
+  // node_modules/@openchamber/sdk/dist/host-errors.js
+  class HostRequestError extends Error {
+    code;
+    constructor(code, message) {
+      super(message);
+      this.name = "HostRequestError";
+      this.code = code;
+    }
+  }
+  var requireIdentity = (value, maximum = 1024) => {
+    if (!value.trim() || value.length > maximum)
+      throw new HostRequestError("HOST_REJECTED", `Identity must contain 1 to ${maximum} characters.`);
+  };
+
+  // node_modules/@openchamber/sdk/dist/microphone.js
+  var GUEST_MICROPHONE_SAMPLE_RATE_MIN = 8000;
+  var GUEST_MICROPHONE_SAMPLE_RATE_MAX = 192000;
+  var GUEST_MICROPHONE_OPEN_TIMEOUT_MS = 120000;
+  var createSampleQueue = (capacity) => {
+    const chunks = [];
+    let offset = 0;
+    let queued = 0;
+    return {
+      push: (samples) => {
+        chunks.push(samples);
+        queued += samples.length;
+        while (queued - offset > capacity && chunks.length > 1) {
+          const dropped = chunks.shift();
+          queued -= dropped?.length ?? 0;
+          offset = 0;
+        }
+      },
+      pull: (out) => {
+        let written = 0;
+        while (written < out.length && chunks.length > 0) {
+          const head = chunks[0];
+          const count = Math.min(out.length - written, head.length - offset);
+          out.set(head.subarray(offset, offset + count), written);
+          written += count;
+          offset += count;
+          if (offset >= head.length) {
+            chunks.shift();
+            queued -= head.length;
+            offset = 0;
+          }
+        }
+        out.fill(0, written);
+      },
+      clear: () => {
+        chunks.length = 0;
+        offset = 0;
+        queued = 0;
+      },
+      get size() {
+        return queued - offset;
+      }
+    };
+  };
+  var createGuestMicrophoneHost = ({ isEnabled, envelope, nextId, send, postClose }) => {
+    let microphone = null;
+    const open = async () => {
+      if (microphone)
+        throw new HostRequestError("HOST_REJECTED", "The microphone is already open in this frame.");
+      if (!isEnabled()) {
+        throw new HostRequestError("UNSUPPORTED", "This OpenChamber cannot share the microphone with extensions.");
+      }
+      const AudioContextCtor = globalThis.AudioContext;
+      if (!(AudioContextCtor instanceof Function))
+        throw new HostRequestError("UNSUPPORTED", "This frame has no Web Audio.");
+      const context = new AudioContextCtor;
+      if (context.sampleRate < GUEST_MICROPHONE_SAMPLE_RATE_MIN || context.sampleRate > GUEST_MICROPHONE_SAMPLE_RATE_MAX) {
+        context.close().catch(() => {
+          return;
+        });
+        throw new HostRequestError("UNSUPPORTED", `Audio at ${context.sampleRate} Hz is not supported.`);
+      }
+      const resumed = context.state === "suspended" ? context.resume().catch(() => {
+        return;
+      }) : undefined;
+      const queue = createSampleQueue(Math.round(context.sampleRate / 4));
+      const processor = context.createScriptProcessor(1024, 1, 1);
+      processor.onaudioprocess = (event) => queue.pull(event.outputBuffer.getChannelData(0));
+      const destination = context.createMediaStreamDestination();
+      processor.connect(destination);
+      const endedListeners = new Set;
+      const open2 = {
+        queue,
+        endedListeners,
+        release: () => {
+          processor.onaudioprocess = null;
+          processor.disconnect();
+          queue.clear();
+          for (const track of destination.stream.getTracks())
+            track.stop();
+          context.close().catch(() => {
+            return;
+          });
+        }
+      };
+      microphone = open2;
+      try {
+        const result = await send({ ...envelope, type: "microphone-open", id: nextId(), payload: { sampleRate: context.sampleRate } }, GUEST_MICROPHONE_OPEN_TIMEOUT_MS);
+        if (!result || !("opened" in result) || result.opened !== true) {
+          throw new HostRequestError("HOST_REJECTED", "Host did not open the microphone.");
+        }
+        await resumed;
+        if (microphone !== open2)
+          throw new HostRequestError("DISCONNECTED", "The microphone closed while it was opening.");
+      } catch (error) {
+        if (microphone === open2)
+          microphone = null;
+        open2.release();
+        postClose();
+        throw error;
+      }
+      return {
+        stream: destination.stream,
+        close: () => {
+          if (microphone !== open2)
+            return;
+          microphone = null;
+          open2.release();
+          postClose();
+        },
+        onEnded: (listener) => {
+          endedListeners.add(listener);
+          return () => {
+            endedListeners.delete(listener);
+          };
+        }
+      };
+    };
+    const handleMessage = (message) => {
+      if (message.type === "microphone-audio") {
+        microphone?.queue.push(message.payload.samples);
+        return;
+      }
+      const open2 = microphone;
+      if (!open2)
+        return;
+      microphone = null;
+      open2.release();
+      for (const listener of open2.endedListeners) {
+        try {
+          listener(message.payload.reason);
+        } catch (error) {
+          console.error(error);
+        }
+      }
+    };
+    const release = () => {
+      if (!microphone)
+        return;
+      postClose();
+      microphone.release();
+      microphone = null;
+    };
+    return { open, handleMessage, release };
+  };
   // node_modules/@openchamber/sdk/dist/status-controls.js
   var GUEST_STATUS_CONTROLS_MAX = 4;
   var GUEST_STATUS_CONTROL_ID = /^[a-z][a-z0-9-]{0,39}$/;
@@ -110,12 +271,25 @@
     return true;
   };
   // node_modules/@openchamber/sdk/dist/manifest.js
+  var GUEST_PROVIDER_LOGO_BYTES_MAX = 1024 * 1024;
   var TRACKER_URL_TOKENS = ["{id}", "{segment}", "{segments+}"];
   var TRACKER_URL_TOKEN_SET = new Set(TRACKER_URL_TOKENS);
   // node_modules/@openchamber/sdk/dist/session-events.js
-  var GUEST_SESSION_EVENT_TYPES = ["turn-finished", "turn-failed", "permission-asked", "question-asked"];
+  var GUEST_SESSION_EVENT_TYPES = [
+    "turn-finished",
+    "turn-failed",
+    "permission-asked",
+    "question-asked",
+    "turn-started",
+    "session-created",
+    "session-archived",
+    "session-deleted"
+  ];
   var SESSION_EVENTS_IDLE_MS = 10 * 60000;
   var EVENT_TYPES = new Set(GUEST_SESSION_EVENT_TYPES);
+  // node_modules/@openchamber/sdk/dist/service-host.js
+  var SERVICE_SCHEDULE_IDLE_MS = 10 * 60000;
+  var MENTIONS_IDLE_MS = 10 * 60000;
   // node_modules/@openchamber/sdk/dist/file-editor.js
   var GUEST_FILE_EDITOR_CONTENT_MAX = 20000000;
   var GUEST_FILE_EDITOR_VERSION_MAX = 256;
@@ -135,6 +309,33 @@
     }
     return true;
   };
+  // node_modules/@openchamber/sdk/dist/model-picker.js
+  var GUEST_MODEL_PROVIDER_ID_MAX = 128;
+  var GUEST_MODEL_ID_MAX = 256;
+  var GUEST_MODEL_PICK_TIMEOUT_MS = 86400000;
+  var isBoundedText = (value, max) => String(value) === value && value.length > 0 && value.length <= max;
+  var isGuestModelRef = (value) => value !== null && value !== undefined && Object(value) === value && isBoundedText(value.providerID, GUEST_MODEL_PROVIDER_ID_MAX) && isBoundedText(value.modelID, GUEST_MODEL_ID_MAX);
+  var isPickModelResult = (value) => Boolean(value && "model" in value && (value.model === null || isGuestModelRef(value.model)));
+  var guestModelPickerCalls = (send, nextId, refuse, hostHasPicker) => ({
+    pickModel: async (request = {}) => {
+      if (!hostHasPicker())
+        return refuse("UNSUPPORTED", "This OpenChamber cannot show its model picker to extensions.");
+      const current = request.current;
+      if (current !== undefined && !isGuestModelRef(current))
+        return refuse("HOST_REJECTED", "current needs a providerID and a modelID.");
+      const result = await send({
+        channel: OPENCHAMBER_SDK_CHANNEL,
+        v: OPENCHAMBER_SDK_API_VERSION,
+        type: "pick-model",
+        id: nextId(),
+        payload: current ? { current: { providerID: current.providerID, modelID: current.modelID } } : {}
+      }, GUEST_MODEL_PICK_TIMEOUT_MS);
+      if (!isPickModelResult(result))
+        return refuse("HOST_REJECTED", "Host did not return a model choice.");
+      return result.model;
+    }
+  });
+
   // node_modules/@openchamber/sdk/dist/popover.js
   var GUEST_POPOVER_ID = /^[A-Za-z0-9_-]{1,80}$/;
   var GUEST_POPOVER_COORDINATE_MAX = 1e5;
@@ -178,12 +379,31 @@
     }
   };
 
+  // node_modules/@openchamber/sdk/dist/navigation.js
+  var GUEST_COMMIT_SHA = /^[0-9a-f]{7,64}$/i;
+  var isGuestCommitSha = (value) => GUEST_COMMIT_SHA.test(value);
+  var GUEST_WALKTHROUGH_BASE_MAX = 255;
+  var guestNavigationCalls = (request, nextId, refuse) => ({
+    openSurface: (surfaceId, options) => request({
+      channel: OPENCHAMBER_SDK_CHANNEL,
+      v: OPENCHAMBER_SDK_API_VERSION,
+      type: "open-surface",
+      id: nextId(),
+      payload: options === undefined ? { surfaceId } : { surfaceId, options }
+    }),
+    openCommit: (sha) => isGuestCommitSha(sha) ? request({ channel: OPENCHAMBER_SDK_CHANNEL, v: OPENCHAMBER_SDK_API_VERSION, type: "open-commit", id: nextId(), payload: { sha } }) : refuse("Commit id must be 7 to 64 hex characters."),
+    openWalkthrough: ({ base }) => {
+      const trimmed = base.trim();
+      if (!trimmed || trimmed.length > GUEST_WALKTHROUGH_BASE_MAX)
+        return refuse(`Base must contain 1 to ${GUEST_WALKTHROUGH_BASE_MAX} characters.`);
+      return request({ channel: OPENCHAMBER_SDK_CHANNEL, v: OPENCHAMBER_SDK_API_VERSION, type: "open-walkthrough", id: nextId(), payload: { base: trimmed } });
+    }
+  });
   // node_modules/@openchamber/sdk/dist/contract.js
+  var GUEST_BLOCK_ANSWER_MAX = 2000;
   var GUEST_FILE_STAT_KINDS = ["file", "directory", "other", "missing"];
   var isStartSessionResult = (value) => Boolean(value && "sessionId" in value);
   var isPromptResult = (value) => Boolean(value && "sent" in value && !("sessionId" in value));
-  var GUEST_COMMIT_SHA = /^[0-9a-f]{7,64}$/i;
-  var isGuestCommitSha = (value) => GUEST_COMMIT_SHA.test(value);
   var GUEST_TOAST_MAX = 500;
   var GUEST_CLIPBOARD_TEXT_MAX = 32000;
   var GUEST_COMPOSE_TEXT_MAX = 16000;
@@ -206,6 +426,11 @@
   var GUEST_BADGE_MAX = 999;
   var GUEST_FRAME_HEIGHT_MAX = 1e4;
   var GUEST_RESOLVE_ERROR_MAX = 500;
+  var GUEST_TRACKER_ID_MAX = 1024;
+  var GUEST_TRACKER_QUERY_MAX = 512;
+  var GUEST_TRACKER_CURSOR_MAX = 2048;
+  var GUEST_TRACKER_STATE_MAX = 32;
+  var GUEST_TRACKER_TIMEOUT_MS = 120000;
   var HOST_REQUEST_ERROR_CODES = [
     "HOST_UNAVAILABLE",
     "HOST_TIMEOUT",
@@ -325,7 +550,6 @@
   };
   var serviceStatusSet = new Set(SERVICE_STATUS_VALUES);
   var isServiceStatusResult = (value) => Boolean(value && "status" in value && serviceStatusSet.has(String(value.status)) && !("body" in value));
-  var isGuestRequestResult = (value) => Boolean(value && "status" in value && "body" in value && Number.isInteger(value.status));
   var isFileReadResult = (value) => Boolean(value && "content" in value && String(value.content) === value.content);
   var isFileWriteResult = (value) => Boolean(value && "written" in value && value.written === true);
   var isFileListResult = (value) => Boolean(value && "entries" in value && Array.isArray(value.entries));
@@ -335,6 +559,7 @@
   var HOST_PUSH_TYPES = new Set([
     "workspace",
     "shells",
+    "knowledge",
     "ready",
     "directory",
     "session",
@@ -344,12 +569,15 @@
     "item",
     "resolve",
     "action",
+    "service-event",
     "status-control-event",
     "popover-closed",
     "file-open",
     "file-snapshot",
     "file-saved",
-    "generate-late"
+    "generate-late",
+    "microphone-audio",
+    "microphone-ended"
   ]);
   var asWireRecord = (data) => Object(data) === data ? data : null;
   var isNonEmptyString = (value) => String(value) === value && value.length > 0;
@@ -393,18 +621,321 @@
     return wire;
   };
 
+  // node_modules/@openchamber/sdk/dist/session-links.js
+  var guestSessionLinkCalls = (request, nextId, refuse, hostSupportsTargets) => {
+    const envelope = { channel: OPENCHAMBER_SDK_CHANNEL, v: OPENCHAMBER_SDK_API_VERSION };
+    const badTarget = (sessionId) => sessionId !== undefined && (!sessionId.trim() || sessionId.length > 1024);
+    const unsupported = () => refuse("UNSUPPORTED", "This OpenChamber cannot target a session or remove a link.");
+    return {
+      sessionLink: (payload) => {
+        if (badTarget(payload.sessionId))
+          return refuse("HOST_REJECTED", "Identity must contain 1 to 1024 characters.");
+        if (payload.sessionId !== undefined && !hostSupportsTargets())
+          return unsupported();
+        return request({ ...envelope, type: "session-link", id: nextId(), payload: { ...clampAttachRequest(payload), sessionId: payload.sessionId } });
+      },
+      sessionUnlink: ({ url, sessionId }) => {
+        if (badTarget(sessionId))
+          return refuse("HOST_REJECTED", "Identity must contain 1 to 1024 characters.");
+        if (!hostSupportsTargets())
+          return unsupported();
+        const address = url.trim().slice(0, GUEST_ATTACH_URL_MAX);
+        if (!address)
+          return refuse("BAD_PATH", "A link URL is required.");
+        return request({ ...envelope, type: "session-unlink", id: nextId(), payload: { url: address, sessionId } });
+      }
+    };
+  };
+
+  // node_modules/@openchamber/sdk/dist/service-bytes.js
+  var GUEST_SERVICE_BYTES_MAX = 67108864;
+  var GUEST_SERVICE_BYTES_TIMEOUT_MS = 300000;
+  var isGuestRequestResult = (value) => Boolean(value && "status" in value && "body" in value && Number.isInteger(value.status));
+  var isGuestServiceBytesResult = (value) => Boolean(value && "status" in value && "bytes" in value && Number.isInteger(value.status) && value.bytes instanceof Uint8Array);
+  var guestServiceRequestCall = (send, nextId, refuse, rejectBadPath, hostMovesBytes) => {
+    async function serviceRequest(payload) {
+      if (!isGuestRequestPath(payload.path))
+        return rejectBadPath();
+      const wantsBytes = payload.responseType === "bytes";
+      const binary = payload.bytes !== undefined || wantsBytes;
+      if (binary && !hostMovesBytes()) {
+        return refuse("UNSUPPORTED", "This OpenChamber cannot move bytes between a panel and its service.");
+      }
+      if (payload.bytes !== undefined) {
+        if (!(payload.bytes instanceof Uint8Array) || payload.body !== undefined || payload.method === "GET") {
+          return refuse("HOST_REJECTED", "Send bytes as a Uint8Array, without a body, on a method other than GET.");
+        }
+        if (payload.bytes.byteLength > GUEST_SERVICE_BYTES_MAX) {
+          return refuse("FILE_TOO_LARGE", `Bytes are over ${GUEST_SERVICE_BYTES_MAX}.`);
+        }
+      }
+      const message = {
+        channel: OPENCHAMBER_SDK_CHANNEL,
+        v: OPENCHAMBER_SDK_API_VERSION,
+        type: "service-request",
+        id: nextId(),
+        payload
+      };
+      const result = await (binary ? send(message, GUEST_SERVICE_BYTES_TIMEOUT_MS) : send(message));
+      if (wantsBytes) {
+        if (isGuestServiceBytesResult(result))
+          return result;
+      } else if (isGuestRequestResult(result)) {
+        return result;
+      }
+      return refuse("HOST_REJECTED", "Host service request result was empty.");
+    }
+    return serviceRequest;
+  };
+
+  // node_modules/@openchamber/sdk/dist/project-icon.js
+  var isGuestProjectIcon = (value) => {
+    if (!value || Object(value) !== value)
+      return false;
+    const icon = value;
+    if (icon.kind === "image") {
+      const mime = String(icon.mime);
+      const dataUrl = String(icon.dataUrl);
+      const background = icon.background === null ? null : String(icon.background);
+      return mime === icon.mime && mime.length > 0 && dataUrl === icon.dataUrl && dataUrl.startsWith("data:") && (background === null || background === icon.background);
+    }
+    if (icon.kind === "symbol") {
+      const symbol = String(icon.symbol);
+      const color = icon.color === null ? null : String(icon.color);
+      return symbol === icon.symbol && symbol.length > 0 && (color === null || color === icon.color);
+    }
+    return false;
+  };
+
+  // node_modules/@openchamber/sdk/dist/workspace-client.js
+  var guestWorkspaceCalls = (send, nextId, requireIdentity2, refuse) => {
+    const envelope = { channel: OPENCHAMBER_SDK_CHANNEL, v: OPENCHAMBER_SDK_API_VERSION };
+    const readWorkspace = async (query) => {
+      if (query.kind !== "projects")
+        requireIdentity2(query.projectId);
+      const result = await send({ ...envelope, type: "workspace-read", id: nextId(), payload: query });
+      if (!result || !("kind" in result) || !("state" in result) || result.kind !== query.kind)
+        return refuse("Host did not return workspace data.");
+      return result;
+    };
+    return {
+      listProjects: async () => {
+        const result = await readWorkspace({ kind: "projects" });
+        if (result.kind !== "projects")
+          return refuse("Expected projects.");
+        return result;
+      },
+      getProjectIcon: async (projectId) => {
+        requireIdentity2(projectId);
+        const result = await send({ ...envelope, type: "project-icon", id: nextId(), payload: { projectId } });
+        if (!isGuestProjectIcon(result))
+          return refuse("Host did not return a project icon.");
+        return result;
+      },
+      listWorktrees: async (projectId) => {
+        const result = await readWorkspace({ kind: "worktrees", projectId });
+        if (result.kind !== "worktrees")
+          return refuse("Expected worktrees.");
+        return result;
+      },
+      listSessions: async (projectId) => {
+        const result = await readWorkspace({ kind: "sessions", projectId });
+        if (result.kind !== "sessions")
+          return refuse("Expected sessions.");
+        return result;
+      }
+    };
+  };
+
+  // node_modules/@openchamber/sdk/dist/knowledge-client.js
+  var envelope = { channel: OPENCHAMBER_SDK_CHANNEL, v: OPENCHAMBER_SDK_API_VERSION };
+  var isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+  var validSnapshot = (snapshot) => Array.isArray(snapshot.plans) && Array.isArray(snapshot.todos) && isCount(snapshot.plansTotal) && isCount(snapshot.todosTotal) && (snapshot.complete === true || snapshot.complete === false) && ["ready", "loading", "error"].includes(snapshot.state);
+  var guestKnowledgeCalls = ({ send, post, nextId, isDisposed, emit }) => {
+    const listeners = new Map;
+    const calls = {
+      listKnowledge: async (projectId, options) => {
+        requireIdentity(projectId, GUEST_KNOWLEDGE_ID_MAX);
+        const { plansOffset, todosOffset } = options ?? {};
+        if ([plansOffset, todosOffset].some((offset) => offset !== undefined && !isCount(offset))) {
+          throw new HostRequestError("HOST_REJECTED", "Knowledge offsets must be non-negative safe integers.");
+        }
+        const result = await send({ ...envelope, type: "knowledge-list", id: nextId(), payload: { projectId, plansOffset, todosOffset } });
+        if (!result || !("kind" in result) || result.kind !== "knowledge" || result.projectId !== projectId || !validSnapshot(result)) {
+          throw new HostRequestError("HOST_REJECTED", "Host did not return project knowledge.");
+        }
+        return result;
+      },
+      onKnowledge: async (projectId, listener) => {
+        requireIdentity(projectId, GUEST_KNOWLEDGE_ID_MAX);
+        const subscriptionId = nextId();
+        const unsubscribe = () => {
+          if (!listeners.delete(subscriptionId) || isDisposed())
+            return;
+          post({ ...envelope, type: "knowledge-unsubscribe", id: nextId(), payload: { subscriptionId } });
+        };
+        listeners.set(subscriptionId, (snapshot) => {
+          if (snapshot?.kind === "knowledge" && snapshot.projectId === projectId && validSnapshot(snapshot))
+            listener(snapshot);
+        });
+        try {
+          await send({ ...envelope, type: "knowledge-subscribe", id: nextId(), payload: { subscriptionId, projectId } });
+        } catch (error) {
+          unsubscribe();
+          throw error;
+        }
+        return unsubscribe;
+      },
+      readKnowledgePlan: async (projectId, planId) => {
+        requireIdentity(projectId, GUEST_KNOWLEDGE_ID_MAX);
+        requireIdentity(planId, GUEST_KNOWLEDGE_ID_MAX);
+        const result = await send({ ...envelope, type: "knowledge-read-plan", id: nextId(), payload: { projectId, planId } });
+        if (!result || !("id" in result) || result.id !== planId || !("title" in result) || String(result.title) !== result.title || !("body" in result) || String(result.body) !== result.body) {
+          throw new HostRequestError("HOST_REJECTED", "Host did not return a project plan.");
+        }
+        return { id: result.id, title: result.title, body: result.body };
+      },
+      openKnowledgePlan: async (projectId, planId) => {
+        requireIdentity(projectId, GUEST_KNOWLEDGE_ID_MAX);
+        requireIdentity(planId, GUEST_KNOWLEDGE_ID_MAX);
+        await send({ ...envelope, type: "knowledge-open-plan", id: nextId(), payload: { projectId, planId } });
+      }
+    };
+    return {
+      calls,
+      push: ({ payload }) => {
+        const listener = listeners.get(payload.subscriptionId);
+        if (listener)
+          emit([listener], payload.snapshot);
+      },
+      dispose: () => {
+        for (const subscriptionId of listeners.keys()) {
+          post({ ...envelope, type: "knowledge-unsubscribe", id: nextId(), payload: { subscriptionId } });
+        }
+        listeners.clear();
+      }
+    };
+  };
+  // node_modules/@openchamber/sdk/dist/tracker-provider-items.js
+  var TRACKER_PROVIDER_LIST_MAX = 100;
+  var TRACKER_PROVIDER_FIELDS_MAX = 20;
+  var TRACKER_PROVIDER_FIELD_LABEL_MAX = 128;
+  var TRACKER_PROVIDER_FIELD_VALUE_MAX = 1024;
+
+  // node_modules/@openchamber/sdk/dist/tracker-reads.js
+  var isPeopleFilter = (value) => value === "any" || value === "me" || value === "created";
+  var isPriorityFilter = (value) => value === "all" || value === "none" || value === "urgent" || value === "high" || value === "medium" || value === "low";
+  var readTrackerText = (value, maximum, label) => {
+    const text = value.trim();
+    if (!text || text.length > maximum) {
+      throw new HostRequestError("HOST_REJECTED", `${label} must contain 1 to ${maximum} characters.`);
+    }
+    return text;
+  };
+  var readOptionalText = (value, maximum, label) => value === undefined ? undefined : readTrackerText(value, maximum, label);
+  var clampListOptions = (options) => {
+    const clamped = {};
+    const query = readOptionalText(options.query, GUEST_TRACKER_QUERY_MAX, "Query");
+    if (query !== undefined)
+      clamped.query = query;
+    const cursor = readOptionalText(options.cursor, GUEST_TRACKER_CURSOR_MAX, "Cursor");
+    if (cursor !== undefined)
+      clamped.cursor = cursor;
+    const state = readOptionalText(options.state, GUEST_TRACKER_STATE_MAX, "State filter");
+    if (state !== undefined)
+      clamped.state = state;
+    if (options.people !== undefined) {
+      if (!isPeopleFilter(options.people))
+        throw new HostRequestError("HOST_REJECTED", `Unknown people filter: ${String(options.people)}`);
+      clamped.people = options.people;
+    }
+    if (options.priority !== undefined) {
+      if (!isPriorityFilter(options.priority))
+        throw new HostRequestError("HOST_REJECTED", `Unknown priority filter: ${String(options.priority)}`);
+      clamped.priority = options.priority;
+    }
+    if (options.containerId === null)
+      clamped.containerId = null;
+    else if (options.containerId !== undefined)
+      clamped.containerId = readTrackerText(options.containerId, GUEST_TRACKER_ID_MAX, "Container id");
+    return clamped;
+  };
+  var isTrackerCategory = (value) => value === "triage" || value === "backlog" || value === "todo" || value === "in-progress" || value === "done" || value === "canceled";
+  var isTrackerPriority = (value) => value === "none" || value === "urgent" || value === "high" || value === "medium" || value === "low";
+  var isTrackerContainerKind = (value) => value === "project" || value === "board" || value === "sprint";
+  var isText = (value, maximum) => String(value) === value && value.length >= 1 && value.length <= maximum;
+  var isBoundedText2 = (value, maximum) => String(value) === value && value.length <= maximum;
+  var isNullableText = (value, maximum) => value === null || value === undefined || isBoundedText2(value, maximum);
+  var isUrl = (value) => isText(value, 2048) && /^https?:\/\//i.test(value) && URL.canParse(value);
+  var isTrackerPerson = (person) => Object(person) === person && !Array.isArray(person) && isNullableText(person.name, 256) && isNullableText(person.avatarUrl, 2048);
+  var isTrackerState = (state) => Object(state) === state && !Array.isArray(state) && (state.id === null || isText(state.id, 1024)) && isBoundedText2(state.name, 256) && (state.category === null || isTrackerCategory(state.category));
+  var isTrackerLabel = (label) => Object(label) === label && !Array.isArray(label) && isText(label.id, 1024) && isText(label.name, 256) && isNullableText(label.color, 32);
+  var isTrackerField = (field) => Object(field) === field && !Array.isArray(field) && isText(field.id, 1024) && isText(field.label, TRACKER_PROVIDER_FIELD_LABEL_MAX) && isBoundedText2(field.value, TRACKER_PROVIDER_FIELD_VALUE_MAX);
+  var isTrackerProgress = (progress) => Object(progress) === progress && !Array.isArray(progress) && Number.isInteger(progress.total) && progress.total >= 0 && Number.isInteger(progress.done) && progress.done >= 0 && (progress.more === true || progress.more === false);
+  var isTrackerContainerParent = (parent) => Object(parent) === parent && !Array.isArray(parent) && isText(parent.id, 1024) && isNullableText(parent.key, 64) && isText(parent.name, 256);
+  var isTrackerContainer = (container) => Object(container) === container && !Array.isArray(container) && isText(container.id, 1024) && isNullableText(container.key, 64) && isText(container.name, 256) && (container.kind === undefined || isTrackerContainerKind(container.kind)) && (container.parent === undefined || container.parent === null || isTrackerContainerParent(container.parent));
+  var isTrackerItemSummary = (item) => Object(item) === item && !Array.isArray(item) && isText(item.provider, 256) && isText(item.id, 1024) && isText(item.identifier, 128) && isBoundedText2(item.title, 4096) && isUrl(item.url) && (item.state === null || isTrackerState(item.state)) && (item.priority === undefined || item.priority === null || isTrackerPriority(item.priority)) && (item.labels === undefined || Array.isArray(item.labels) && item.labels.length <= TRACKER_PROVIDER_LIST_MAX && item.labels.every(isTrackerLabel)) && (item.fields === undefined || Array.isArray(item.fields) && item.fields.length <= TRACKER_PROVIDER_FIELDS_MAX && item.fields.every(isTrackerField)) && (item.assignee === undefined || item.assignee === null || isTrackerPerson(item.assignee)) && (item.container === undefined || item.container === null || isTrackerContainer(item.container)) && (item.progress === undefined || item.progress === null || isTrackerProgress(item.progress)) && isNullableText(item.updatedAt, 64) && (item.parent === undefined || item.parent === null || isTrackerItemSummary(item.parent));
+  var isTrackerComment = (comment) => Object(comment) === comment && !Array.isArray(comment) && isText(comment.id, 1024) && isBoundedText2(comment.body, 65536) && isNullableText(comment.createdAt, 64) && (comment.author === null || isTrackerPerson(comment.author));
+  var isTrackerItem = (item) => isTrackerItemSummary(item) && isNullableText(item.description, 262144) && (item.comments === undefined || Array.isArray(item.comments) && item.comments.length <= TRACKER_PROVIDER_LIST_MAX && item.comments.every(isTrackerComment)) && (item.children === undefined || Array.isArray(item.children) && item.children.length <= TRACKER_PROVIDER_LIST_MAX && item.children.every(isTrackerItemSummary)) && (item.childrenMore === undefined || item.childrenMore === true || item.childrenMore === false);
+  var isTrackerListResult = (result) => {
+    if (Object(result) !== result || Array.isArray(result))
+      return false;
+    if (result.connected === false)
+      return true;
+    return result.connected === true && Array.isArray(result.items) && result.items.length <= TRACKER_PROVIDER_LIST_MAX && result.items.every(isTrackerItemSummary) && isNullableText(result.cursor, GUEST_TRACKER_CURSOR_MAX) && (result.hasMore === true || result.hasMore === false);
+  };
+  var isTrackerItemResult = (result) => {
+    if (Object(result) !== result || Array.isArray(result))
+      return false;
+    if (result.connected === false)
+      return true;
+    return result.connected === true && (result.item === null || isTrackerItem(result.item));
+  };
+  var isTrackerFilterOptions = (result) => Object(result) === result && !Array.isArray(result) && isText(result.name, 256) && Array.isArray(result.stateFilters) && result.stateFilters.length <= GUEST_TRACKER_STATE_MAX && result.stateFilters.every((state) => isText(state, GUEST_TRACKER_STATE_MAX)) && (result.people === true || result.people === false) && (result.priority === true || result.priority === false);
+  var isGuestTrackerResult = (value, op) => {
+    if (!value || !("op" in value) || !("result" in value) || op !== undefined && value.op !== op)
+      return false;
+    if (value.op === "list")
+      return isTrackerListResult(value.result);
+    if (value.op === "get")
+      return isTrackerItemResult(value.result);
+    if (value.op === "filters")
+      return isTrackerFilterOptions(value.result);
+    return false;
+  };
+  var createGuestTrackerReadClient = ({ envelope: envelope2, nextId, send }) => {
+    const call = async (payload) => {
+      const answer = await send({ ...envelope2, type: "tracker", id: nextId(), payload });
+      if (!isGuestTrackerResult(answer, payload.op)) {
+        throw new HostRequestError("HOST_REJECTED", "Host did not return tracker data.");
+      }
+      return answer;
+    };
+    return {
+      list: async (options = {}) => {
+        const answer = await call({ op: "list", options: clampListOptions(options) });
+        if (answer.op !== "list")
+          throw new HostRequestError("HOST_REJECTED", "Host did not return tracker items.");
+        return answer.result;
+      },
+      get: async (id) => {
+        const answer = await call({ op: "get", id: readTrackerText(id, GUEST_TRACKER_ID_MAX, "Item id") });
+        if (answer.op !== "get")
+          throw new HostRequestError("HOST_REJECTED", "Host did not return the tracker item.");
+        return answer.result;
+      },
+      filters: async () => {
+        const answer = await call({ op: "filters" });
+        if (answer.op !== "filters")
+          throw new HostRequestError("HOST_REJECTED", "Host did not return tracker filters.");
+        return answer.result;
+      }
+    };
+  };
+
   // node_modules/@openchamber/sdk/dist/host.js
   var isKeyEvent = (event) => ("key" in event) && ("metaKey" in event) && ("ctrlKey" in event);
   var isSaveShortcut = (event) => (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "s";
-
-  class HostRequestError extends Error {
-    code;
-    constructor(code, message) {
-      super(message);
-      this.name = "HostRequestError";
-      this.code = code;
-    }
-  }
   var rejectBadPath = () => Promise.reject(new HostRequestError("BAD_PATH", 'Request path must start with "/" and stay on the declared origin.'));
   var rejectBadFilePath = () => Promise.reject(new HostRequestError("BAD_PATH", `File path must be 1 to ${GUEST_FILE_PATH_MAX} characters without NUL or backslash.`));
   var deviceStorageScope = (options) => {
@@ -426,6 +957,7 @@
     }
     const acceptSource = options.acceptSource ?? ((source) => source === target.parent);
     const requestTimeoutMs = options.requestTimeoutMs ?? GUEST_REQUEST_TIMEOUT_MS;
+    const trackerTimeoutMs = options.trackerTimeoutMs ?? GUEST_TRACKER_TIMEOUT_MS;
     const readyListeners = new Set;
     const directoryListeners = new Set;
     const sessionListeners = new Set;
@@ -433,6 +965,8 @@
     const connectionListeners = new Set;
     const settingsListeners = new Set;
     const itemListeners = new Set;
+    const blockListeners = new Set;
+    const serviceEventListeners = new Set;
     const statusControlListeners = new Set;
     const popoverClosedListeners = new Set;
     const lateGenerateListeners = new Set;
@@ -499,6 +1033,12 @@
           emit([listener], message.payload.snapshot);
         return;
       }
+      if (message.type === "knowledge")
+        return knowledge.push(message);
+      if (message.type === "microphone-audio" || message.type === "microphone-ended") {
+        microphone.handleMessage(message);
+        return;
+      }
       if (message.type === "ready") {
         lastReady = message.payload;
         lastLifecycle = lifecycleFromSession(message.payload.session);
@@ -511,7 +1051,13 @@
         emit(connectionListeners, message.payload.connection);
         emit(settingsListeners, message.payload.settings);
         emit(itemListeners, message.payload.item);
+        if (message.payload.block)
+          emit(blockListeners, message.payload.block);
         listenForLateGenerate();
+        return;
+      }
+      if (message.type === "service-event") {
+        emit(serviceEventListeners, message.payload);
         return;
       }
       if (message.type === "generate-late") {
@@ -564,6 +1110,9 @@
           lastReady = { ...lastReady, item: message.payload.item };
         }
         emit(itemListeners, message.payload.item);
+        const receipt = event.ports[0];
+        receipt?.postMessage(null);
+        receipt?.close();
         return;
       }
       if (message.type === "status-control-event") {
@@ -670,12 +1219,6 @@
       }
       waiter.reject(new HostRequestError(message.code, message.error));
     };
-    target.addEventListener("message", onMessage);
-    post({
-      channel: OPENCHAMBER_SDK_CHANNEL,
-      v: OPENCHAMBER_SDK_API_VERSION,
-      type: "hello"
-    });
     const send = (message, timeoutMs = requestTimeoutMs) => {
       if (disposed || target.parent === target) {
         return Promise.reject(new HostRequestError("HOST_UNAVAILABLE", "No host frame. This page is not in an iframe."));
@@ -692,12 +1235,22 @@
     const request = (message) => send(message).then(() => {
       return;
     });
-    const envelope = { channel: OPENCHAMBER_SDK_CHANNEL, v: OPENCHAMBER_SDK_API_VERSION };
+    const envelope2 = { channel: OPENCHAMBER_SDK_CHANNEL, v: OPENCHAMBER_SDK_API_VERSION };
     const notify = (message) => {
       if (!disposed && target.parent !== target)
         post(message);
     };
-    const requestFileSave = () => notify({ ...envelope, type: "file-save" });
+    const requestFileSave = () => notify({ ...envelope2, type: "file-save" });
+    const microphone = createGuestMicrophoneHost({
+      isEnabled: () => lastReady?.features?.microphone === true,
+      envelope: envelope2,
+      nextId: () => nextId(ids),
+      send,
+      postClose: () => {
+        if (!disposed && target.parent !== target)
+          post({ ...envelope2, type: "microphone-close", id: nextId(ids) });
+      }
+    });
     const onSaveShortcut = (event) => {
       if (!isKeyEvent(event) || !isSaveShortcut(event))
         return;
@@ -748,36 +1301,23 @@
       popoverFocusActive = false;
       reportPopoverActivity();
     };
-    const requireIdentity = (value, maximum = 1024) => {
-      if (!value.trim() || value.length > maximum)
-        throw new HostRequestError("HOST_REJECTED", `Identity must contain 1 to ${maximum} characters.`);
-    };
-    const readWorkspace = async (query) => {
-      if (query.kind !== "projects")
-        requireIdentity(query.projectId);
-      const result = await send({ ...envelope, type: "workspace-read", id: nextId(ids), payload: query });
-      if (!result || !("kind" in result) || !("state" in result) || result.kind !== query.kind) {
-        throw new HostRequestError("HOST_REJECTED", "Host did not return workspace data.");
-      }
-      return result;
-    };
     const subscribeWorkspace = async (query, listener) => {
       if (query.kind !== "projects")
         requireIdentity(query.projectId);
       const subscriptionId = nextId(ids);
       workspaceListeners.set(subscriptionId, listener);
       try {
-        await request({ ...envelope, type: "workspace-subscribe", id: nextId(ids), payload: { subscriptionId, query } });
+        await request({ ...envelope2, type: "workspace-subscribe", id: nextId(ids), payload: { subscriptionId, query } });
       } catch (error) {
         workspaceListeners.delete(subscriptionId);
         if (!disposed)
-          post({ ...envelope, type: "workspace-unsubscribe", id: nextId(ids), payload: { subscriptionId } });
+          post({ ...envelope2, type: "workspace-unsubscribe", id: nextId(ids), payload: { subscriptionId } });
         throw error;
       }
       return () => {
         if (!workspaceListeners.delete(subscriptionId) || disposed)
           return;
-        post({ ...envelope, type: "workspace-unsubscribe", id: nextId(ids), payload: { subscriptionId } });
+        post({ ...envelope2, type: "workspace-unsubscribe", id: nextId(ids), payload: { subscriptionId } });
       };
     };
     const subscribeShells = async (scope, listener) => {
@@ -788,17 +1328,17 @@
       const subscriptionId = nextId(ids);
       shellsListeners.set(subscriptionId, listener);
       try {
-        await request({ ...envelope, type: "shells-subscribe", id: nextId(ids), payload: { subscriptionId, scope } });
+        await request({ ...envelope2, type: "shells-subscribe", id: nextId(ids), payload: { subscriptionId, scope } });
       } catch (error) {
         shellsListeners.delete(subscriptionId);
         if (!disposed)
-          post({ ...envelope, type: "shells-unsubscribe", id: nextId(ids), payload: { subscriptionId } });
+          post({ ...envelope2, type: "shells-unsubscribe", id: nextId(ids), payload: { subscriptionId } });
         throw error;
       }
       return () => {
         if (!shellsListeners.delete(subscriptionId) || disposed)
           return;
-        post({ ...envelope, type: "shells-unsubscribe", id: nextId(ids), payload: { subscriptionId } });
+        post({ ...envelope2, type: "shells-unsubscribe", id: nextId(ids), payload: { subscriptionId } });
       };
     };
     const storage = async (payload) => {
@@ -814,13 +1354,16 @@
       if (payload.scope === "device" && lastReady?.features?.deviceStorage !== true) {
         throw new HostRequestError("UNSUPPORTED", "This host does not support device storage.");
       }
-      const result = await send({ ...envelope, type: "storage", id: nextId(ids), payload });
+      const result = await send({ ...envelope2, type: "storage", id: nextId(ids), payload });
       if (!result || !("storage" in result) || result.op !== payload.op)
         throw new HostRequestError("HOST_REJECTED", "Host did not return storage data.");
       return result;
     };
-    const closePopover = (id, reason) => lastReady?.features?.popovers !== true && !(lastReady?.surface === "popover" && lastReady.popover?.id === id) ? Promise.reject(new HostRequestError("UNSUPPORTED", "This host does not support popovers.")) : request({ ...envelope, type: "popover-close", id: nextId(ids), payload: reason ? { id, reason } : { id } });
-    const setPopoverAnchorActive = (id, active) => lastReady?.features?.popovers !== true && !(lastReady?.surface === "popover" && lastReady.popover?.id === id) ? Promise.reject(new HostRequestError("UNSUPPORTED", "This host does not support popovers.")) : request({ ...envelope, type: "popover-anchor", id: nextId(ids), payload: { id, active } });
+    const closePopover = (id, reason) => lastReady?.features?.popovers !== true && !(lastReady?.surface === "popover" && lastReady.popover?.id === id) ? Promise.reject(new HostRequestError("UNSUPPORTED", "This host does not support popovers.")) : request({ ...envelope2, type: "popover-close", id: nextId(ids), payload: reason ? { id, reason } : { id } });
+    const setPopoverAnchorActive = (id, active) => lastReady?.features?.popovers !== true && !(lastReady?.surface === "popover" && lastReady.popover?.id === id) ? Promise.reject(new HostRequestError("UNSUPPORTED", "This host does not support popovers.")) : request({ ...envelope2, type: "popover-anchor", id: nextId(ids), payload: { id, active } });
+    const knowledge = guestKnowledgeCalls({ send, post, emit, nextId: () => nextId(ids), isDisposed: () => disposed });
+    target.addEventListener("message", onMessage);
+    post({ ...envelope2, type: "hello" });
     target.addEventListener("keydown", onPopoverEscape, true);
     target.addEventListener("pointerover", onPopoverPointerOver);
     target.addEventListener("pointermove", onPopoverPointerOver);
@@ -835,24 +1378,7 @@
             actionHandler = null;
         };
       },
-      listProjects: async () => {
-        const result = await readWorkspace({ kind: "projects" });
-        if (result.kind !== "projects")
-          throw new HostRequestError("HOST_REJECTED", "Expected projects.");
-        return result;
-      },
-      listWorktrees: async (projectId) => {
-        const result = await readWorkspace({ kind: "worktrees", projectId });
-        if (result.kind !== "worktrees")
-          throw new HostRequestError("HOST_REJECTED", "Expected worktrees.");
-        return result;
-      },
-      listSessions: async (projectId) => {
-        const result = await readWorkspace({ kind: "sessions", projectId });
-        if (result.kind !== "sessions")
-          throw new HostRequestError("HOST_REJECTED", "Expected sessions.");
-        return result;
-      },
+      ...guestWorkspaceCalls(send, () => nextId(ids), requireIdentity, (message) => Promise.reject(new HostRequestError("HOST_REJECTED", message))),
       onProjects: (listener) => subscribeWorkspace({ kind: "projects" }, (snapshot) => {
         if (snapshot.kind === "projects")
           listener(snapshot);
@@ -866,6 +1392,7 @@
           listener(snapshot);
       }),
       onRunningShells: (scope, listener) => subscribeShells(scope, listener),
+      ...knowledge.calls,
       readShellOutput: async (shellId, options2) => {
         requireIdentity(shellId, GUEST_SHELL_ID_MAX);
         const cursor = options2?.cursor;
@@ -876,7 +1403,7 @@
         if (tailBytes !== undefined && (!Number.isInteger(tailBytes) || tailBytes < 1 || tailBytes > GUEST_SHELL_OUTPUT_TAIL_MAX)) {
           throw new HostRequestError("HOST_REJECTED", `Shell output tailBytes must be an integer between 1 and ${GUEST_SHELL_OUTPUT_TAIL_MAX}.`);
         }
-        const result = await send({ ...envelope, type: "shell-output", id: nextId(ids), payload: { shellId, cursor, tailBytes } });
+        const result = await send({ ...envelope2, type: "shell-output", id: nextId(ids), payload: { shellId, cursor, tailBytes } });
         const output = result;
         if (!output || typeof output.output !== "string" || !Number.isFinite(output.cursor)) {
           throw new HostRequestError("HOST_REJECTED", "Host did not return shell output.");
@@ -885,14 +1412,14 @@
       },
       stopShell: async (shellId) => {
         requireIdentity(shellId, GUEST_SHELL_ID_MAX);
-        const result = await send({ ...envelope, type: "shell-stop", id: nextId(ids), payload: { shellId } });
+        const result = await send({ ...envelope2, type: "shell-stop", id: nextId(ids), payload: { shellId } });
         if (result?.stopped !== true)
           throw new HostRequestError("HOST_REJECTED", "Host did not stop the shell.");
         return { stopped: true };
       },
-      openSession: async (sessionId) => {
+      openSession: async (sessionId, options2) => {
         requireIdentity(sessionId);
-        await request({ ...envelope, type: "open-session", id: nextId(ids), payload: { sessionId } });
+        await request({ ...envelope2, type: "open-session", id: nextId(ids), payload: { sessionId, messageId: options2?.messageId } });
       },
       storage: {
         get: async (key, options2) => {
@@ -984,6 +1511,20 @@
           itemListeners.delete(listener);
         };
       },
+      onBlock: (listener) => {
+        blockListeners.add(listener);
+        if (lastReady?.block)
+          listener(lastReady.block);
+        return () => {
+          blockListeners.delete(listener);
+        };
+      },
+      onServiceEvent: (listener) => {
+        serviceEventListeners.add(listener);
+        return () => {
+          serviceEventListeners.delete(listener);
+        };
+      },
       onStatusControl: (listener) => {
         statusControlListeners.add(listener);
         return () => {
@@ -1003,7 +1544,7 @@
         if (!isGuestStatusControls(controls)) {
           return Promise.reject(new HostRequestError("HOST_REJECTED", "Status controls must have unique bounded ids and valid selected options."));
         }
-        return request({ ...envelope, type: "status-controls", id: nextId(ids), payload: { controls } });
+        return request({ ...envelope2, type: "status-controls", id: nextId(ids), payload: { controls } });
       },
       openPopover: (payload) => {
         if (lastReady?.features?.popovers !== true) {
@@ -1012,7 +1553,7 @@
         if (!isGuestPopoverRequest(payload)) {
           return Promise.reject(new HostRequestError("HOST_REJECTED", "Popover requests need bounded geometry and JSON data."));
         }
-        return request({ ...envelope, type: "popover-open", id: nextId(ids), payload });
+        return request({ ...envelope2, type: "popover-open", id: nextId(ids), payload });
       },
       closePopover,
       setPopoverAnchorActive,
@@ -1046,19 +1587,13 @@
         id: nextId(ids),
         payload: { url }
       }),
-      openCommit: (sha) => isGuestCommitSha(sha) ? request({
+      ...guestNavigationCalls(request, () => nextId(ids), (message) => Promise.reject(new HostRequestError("HOST_REJECTED", message))),
+      answerBlock: (text) => request({
         channel: OPENCHAMBER_SDK_CHANNEL,
         v: OPENCHAMBER_SDK_API_VERSION,
-        type: "open-commit",
+        type: "block-answer",
         id: nextId(ids),
-        payload: { sha }
-      }) : Promise.reject(new HostRequestError("HOST_REJECTED", "Commit id must be 7 to 64 hex characters.")),
-      openSurface: (surfaceId) => request({
-        channel: OPENCHAMBER_SDK_CHANNEL,
-        v: OPENCHAMBER_SDK_API_VERSION,
-        type: "open-surface",
-        id: nextId(ids),
-        payload: { surfaceId }
+        payload: { text: text.trim().slice(0, GUEST_BLOCK_ANSWER_MAX) }
       }),
       writeClipboard: (text) => request({
         channel: OPENCHAMBER_SDK_CHANNEL,
@@ -1119,13 +1654,8 @@
         }
         return result;
       }),
-      sessionLink: (payload) => request({
-        channel: OPENCHAMBER_SDK_CHANNEL,
-        v: OPENCHAMBER_SDK_API_VERSION,
-        type: "session-link",
-        id: nextId(ids),
-        payload: clampAttachRequest(payload)
-      }),
+      ...guestSessionLinkCalls(request, () => nextId(ids), (code, message) => Promise.reject(new HostRequestError(code, message)), () => lastReady?.features?.sessionLinks === true),
+      ...guestModelPickerCalls(send, () => nextId(ids), (code, message) => Promise.reject(new HostRequestError(code, message)), () => lastReady?.features?.modelPicker === true),
       close: () => request({
         channel: OPENCHAMBER_SDK_CHANNEL,
         v: OPENCHAMBER_SDK_API_VERSION,
@@ -1156,18 +1686,7 @@
         }
         return result;
       }),
-      serviceRequest: (payload) => (isGuestRequestPath(payload.path) ? send({
-        channel: OPENCHAMBER_SDK_CHANNEL,
-        v: OPENCHAMBER_SDK_API_VERSION,
-        type: "service-request",
-        id: nextId(ids),
-        payload
-      }) : rejectBadPath()).then((result) => {
-        if (!isGuestRequestResult(result)) {
-          throw new HostRequestError("HOST_REJECTED", "Host service request result was empty.");
-        }
-        return result;
-      }),
+      serviceRequest: guestServiceRequestCall(send, () => nextId(ids), (code, message) => Promise.reject(new HostRequestError(code, message)), rejectBadPath, () => lastReady?.features?.serviceBytes === true),
       serviceStatus: () => send({
         channel: OPENCHAMBER_SDK_CHANNEL,
         v: OPENCHAMBER_SDK_API_VERSION,
@@ -1178,6 +1697,11 @@
           throw new HostRequestError("HOST_REJECTED", "Host did not return service status.");
         }
         return result;
+      }),
+      tracker: createGuestTrackerReadClient({
+        envelope: envelope2,
+        nextId: () => nextId(ids),
+        send: (message) => send(message, trackerTimeoutMs)
       }),
       readFile: (path) => (isGuestFilePath(path) ? send({
         channel: OPENCHAMBER_SDK_CHANNEL,
@@ -1275,6 +1799,7 @@
           lateGenerateListeners.delete(listener);
         };
       },
+      openMicrophone: microphone.open,
       setBadge: (count) => request({
         channel: OPENCHAMBER_SDK_CHANNEL,
         v: OPENCHAMBER_SDK_API_VERSION,
@@ -1314,18 +1839,20 @@
           fileSavedListeners.delete(listener);
         };
       },
-      reportFileChange: (change) => notify({ ...envelope, type: "file-change", payload: { dirty: change.dirty, edited: change.edited } }),
+      reportFileChange: (change) => notify({ ...envelope2, type: "file-change", payload: { dirty: change.dirty, edited: change.edited } }),
       requestFileSave,
-      reportFileUnsupported: () => notify({ ...envelope, type: "file-unsupported" }),
+      reportFileUnsupported: () => notify({ ...envelope2, type: "file-unsupported" }),
       dispose: () => {
         for (const subscriptionId of workspaceListeners.keys()) {
-          post({ ...envelope, type: "workspace-unsubscribe", id: nextId(ids), payload: { subscriptionId } });
+          post({ ...envelope2, type: "workspace-unsubscribe", id: nextId(ids), payload: { subscriptionId } });
         }
         workspaceListeners.clear();
         for (const subscriptionId of shellsListeners.keys()) {
-          post({ ...envelope, type: "shells-unsubscribe", id: nextId(ids), payload: { subscriptionId } });
+          post({ ...envelope2, type: "shells-unsubscribe", id: nextId(ids), payload: { subscriptionId } });
         }
         shellsListeners.clear();
+        knowledge.dispose();
+        microphone.release();
         disposed = true;
         resolveHandler = null;
         actionHandler = null;
@@ -1353,6 +1880,8 @@
         connectionListeners.clear();
         settingsListeners.clear();
         itemListeners.clear();
+        blockListeners.clear();
+        serviceEventListeners.clear();
         statusControlListeners.clear();
         popoverClosedListeners.clear();
         lateGenerateListeners.clear();
@@ -1380,6 +1909,7 @@
   var SOURCE_CONTROL_PROVIDER_IDLE_MS = 10 * 60000;
   var NOTIFICATIONS_PROVIDER_IDLE_MS = 10 * 60000;
   var TRACKER_PROVIDER_IDLE_MS = 10 * 60000;
+  var QUOTA_PROVIDER_IDLE_MS = 10 * 60000;
   // node_modules/@openchamber/sdk/dist/service-surface.js
   var SURFACE_CONTROLLERS = ["none", "agent", "user"];
   var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
@@ -1461,7 +1991,7 @@
       root.style.setProperty(hostName, value);
     }
     root.style.setProperty("font-family", theme.tokens.font);
-    root.style.setProperty("font-size", "0.875rem");
+    root.style.setProperty("font-size", theme.tokens.fontSize ?? "0.875rem");
     root.style.setProperty("line-height", "1.45");
     root.style.setProperty("color", theme.tokens.foreground);
   };
@@ -1554,6 +2084,7 @@
     return `
 .oc-sdk[data-tone="${name}"], .oc-sdk [data-tone="${name}"] { --oc-sdk-tone: ${color}; --oc-sdk-tone-text: ${v(`${name}-text`, "inherit")}; }`;
   };
+  var len = (px) => `calc(${px}rem / 14)`;
   var UI_SIZE_CSS = `
 .oc-sdk { box-sizing: border-box; font-size: 0.875rem; line-height: 1.45; }
 .oc-sdk *, .oc-sdk *::before, .oc-sdk *::after { box-sizing: border-box; }
@@ -1562,95 +2093,106 @@
 :where(.oc-sdk) :where(button), :where(button.oc-sdk) { cursor: pointer; background: none; border: 0; padding: 0; }
 .oc-sdk button:disabled, button.oc-sdk:disabled, .oc-sdk[aria-disabled="true"], .oc-sdk [aria-disabled="true"] { opacity: .5; pointer-events: none; }
 
-.oc-sdk-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 32px; padding: 0 12px; border: 1px solid transparent; font-size: 0.875rem; font-weight: 500; line-height: 1; white-space: nowrap; }
-.oc-sdk-btn[data-size="sm"] { gap: 6px; height: 28px; padding: 0 10px; font-size: 0.8125rem; }
-.oc-sdk-btn[data-size="xs"] { gap: 4px; height: 24px; padding: 0 8px; font-size: 0.75rem; }
+.oc-sdk-btn { display: inline-flex; align-items: center; justify-content: center; gap: ${len(8)}; height: ${len(32)}; padding: 0 ${len(12)}; border: 1px solid transparent; font-size: 0.875rem; font-weight: 500; line-height: 1; white-space: nowrap; }
+.oc-sdk-btn[data-size="sm"] { gap: ${len(6)}; height: ${len(28)}; padding: 0 ${len(10)}; font-size: 0.8125rem; }
+.oc-sdk-btn[data-size="xs"] { gap: ${len(4)}; height: ${len(24)}; padding: 0 ${len(8)}; font-size: 0.75rem; }
 .oc-sdk-btn[data-loading="true"] { opacity: .5; pointer-events: none; }
-.oc-sdk-btn > .oc-sdk-spinner-ring { width: 14px; height: 14px; }
+.oc-sdk-btn > .oc-sdk-spinner-ring { width: ${len(14)}; height: ${len(14)}; }
 
-.oc-sdk-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.oc-sdk-field { display: flex; flex-direction: column; gap: ${len(4)}; min-width: 0; }
 .oc-sdk-field-label { font-size: 0.8125rem; font-weight: 500; }
 .oc-sdk-field-note { font-size: 0.75rem; }
-.oc-sdk-input { display: block; width: 100%; min-width: 0; height: 32px; padding: 0 10px; border: 0; font-size: 0.875rem; line-height: 1.45; appearance: none; }
-textarea.oc-sdk-input { height: auto; padding: 8px 10px; resize: vertical; }
+.oc-sdk-input { display: block; width: 100%; min-width: 0; height: ${len(32)}; padding: 0 ${len(10)}; border: 0; font-size: 0.875rem; line-height: 1.45; appearance: none; }
+textarea.oc-sdk-input { height: auto; padding: ${len(8)} ${len(10)}; resize: vertical; }
 
 .oc-sdk-search { position: relative; min-width: 0; }
-.oc-sdk-search .oc-sdk-input { padding-left: 34px; padding-right: 34px; }
-.oc-sdk-search-icon { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); pointer-events: none; }
-.oc-sdk-search-clear { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: none; align-items: center; justify-content: center; width: 24px; height: 24px; }
+.oc-sdk-search .oc-sdk-input { padding-left: ${len(34)}; padding-right: ${len(34)}; }
+.oc-sdk-search-icon { position: absolute; left: ${len(11)}; top: 50%; transform: translateY(-50%); pointer-events: none; }
+.oc-sdk-search-clear { position: absolute; right: ${len(6)}; top: 50%; transform: translateY(-50%); display: none; align-items: center; justify-content: center; width: ${len(24)}; height: ${len(24)}; }
 .oc-sdk-search[data-active="true"] .oc-sdk-search-clear { display: inline-flex; }
 
-.oc-sdk-select { position: relative; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.oc-sdk-trigger { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; width: auto; max-width: 100%; min-width: 0; height: 28px; padding: 0 10px; border: 1px solid transparent; font-size: 0.8125rem; text-align: left; }
+.oc-sdk-select { position: relative; display: flex; flex-direction: column; gap: ${len(4)}; min-width: 0; }
+.oc-sdk-trigger { display: inline-flex; align-items: center; gap: ${len(6)}; align-self: flex-start; width: auto; max-width: 100%; min-width: 0; height: ${len(28)}; padding: 0 ${len(10)}; border: 1px solid transparent; font-size: 0.8125rem; text-align: left; }
 .oc-sdk-trigger-value { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .oc-sdk-trigger-chevron { flex: 0 0 auto; }
-.oc-sdk-popup { position: fixed; z-index: 50; display: flex; flex-direction: column; gap: 2px; min-width: 160px; max-width: calc(100vw - 16px); max-height: min(320px, calc(100vh - 16px)); overflow: auto; padding: 4px; border: 1px solid transparent; }
-.oc-sdk-popup-search { flex: 0 0 auto; padding: 2px 2px 4px; }
-.oc-sdk-popup-search .oc-sdk-input { height: 28px; font-size: 0.8125rem; }
-.oc-sdk-option { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px; font-size: 0.8125rem; text-align: left; }
+.oc-sdk-popup { position: fixed; z-index: 50; display: flex; flex-direction: column; gap: ${len(2)}; min-width: ${len(160)}; max-width: calc(100vw - ${len(16)}); max-height: min(${len(320)}, calc(100vh - ${len(16)})); overflow: auto; padding: ${len(4)}; border: 1px solid transparent; }
+.oc-sdk-popup-search { flex: 0 0 auto; padding: ${len(2)} ${len(2)} ${len(4)}; }
+.oc-sdk-popup-search .oc-sdk-input { height: ${len(28)}; font-size: 0.8125rem; }
+.oc-sdk-option { display: flex; align-items: center; gap: ${len(8)}; width: 100%; padding: ${len(6)} ${len(8)}; font-size: 0.8125rem; text-align: left; }
 .oc-sdk-option-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .oc-sdk-option-hint { flex: 0 0 auto; font-size: 0.75rem; }
-.oc-sdk-option-check { flex: 0 0 auto; display: inline-flex; width: 14px; visibility: hidden; }
+.oc-sdk-option-check { flex: 0 0 auto; display: inline-flex; width: ${len(14)}; visibility: hidden; }
 .oc-sdk-option[aria-selected="true"] > .oc-sdk-option-check { visibility: visible; }
-.oc-sdk-popup-empty { padding: 8px; font-size: 0.8125rem; }
+.oc-sdk-popup-empty { padding: ${len(8)}; font-size: 0.8125rem; }
 
-.oc-sdk-check { display: inline-flex; align-items: flex-start; gap: 8px; width: 100%; text-align: left; }
-.oc-sdk-check-box { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; margin-top: 3px; border: 1px solid transparent; }
+.oc-sdk-check { display: inline-flex; align-items: flex-start; gap: ${len(8)}; width: 100%; text-align: left; }
+.oc-sdk-check-box { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: ${len(14)}; height: ${len(14)}; margin-top: ${len(3)}; border: 1px solid transparent; }
 .oc-sdk-check-box > svg { display: none; }
 .oc-sdk-check[aria-checked="true"] .oc-sdk-check-box > svg { display: block; }
-.oc-sdk-check-thumb { flex: 0 0 auto; position: relative; width: 36px; height: 20px; }
-.oc-sdk-check-thumb::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; }
+.oc-sdk-check-thumb { flex: 0 0 auto; position: relative; width: ${len(36)}; height: ${len(20)}; --oc-sdk-thumb-travel: ${len(16)}; }
+.oc-sdk-check-thumb::after { content: ""; position: absolute; top: ${len(2)}; left: ${len(2)}; width: ${len(16)}; height: ${len(16)}; }
 .oc-sdk-check-text { display: flex; flex-direction: column; min-width: 0; }
 .oc-sdk-check-label { font-size: 0.875rem; }
 .oc-sdk-check-desc { font-size: 0.75rem; }
 
-.oc-sdk-tabs { display: inline-flex; gap: 2px; padding: 2px; max-width: 100%; overflow: auto; }
-.oc-sdk-tab { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border: 1px solid transparent; font-size: 0.8125rem; font-weight: 500; white-space: nowrap; }
+.oc-sdk-tabs { display: inline-flex; gap: ${len(2)}; padding: ${len(2)}; max-width: 100%; overflow: auto; }
+.oc-sdk-tab { display: inline-flex; align-items: center; gap: ${len(6)}; height: ${len(28)}; padding: 0 ${len(10)}; border: 1px solid transparent; font-size: 0.8125rem; font-weight: 500; white-space: nowrap; }
 .oc-sdk-tab-count { font-size: 0.75rem; font-variant-numeric: tabular-nums; }
 
-.oc-sdk-badge { display: inline-flex; align-items: center; padding: 1px 6px; font-size: 11px; font-weight: 500; line-height: 16px; white-space: nowrap; }
+.oc-sdk-badge { display: inline-flex; align-items: center; padding: ${len(1)} ${len(6)}; font-size: ${len(11)}; font-weight: 500; line-height: ${len(16)}; white-space: nowrap; }
 
 .oc-sdk-list { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.oc-sdk-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px; text-align: left; }
-.oc-sdk-row-lead { flex: 0 0 auto; width: 64px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.75rem; }
+.oc-sdk-row { display: flex; align-items: center; gap: ${len(8)}; width: 100%; padding: ${len(6)} ${len(8)}; text-align: left; }
+.oc-sdk-row-lead { flex: 0 0 auto; width: ${len(64)}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.75rem; }
 .oc-sdk-row-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 .oc-sdk-row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .oc-sdk-row-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.75rem; }
 .oc-sdk-row-meta { flex: 0 0 auto; font-size: 0.75rem; font-variant-numeric: tabular-nums; }
-.oc-sdk-list-empty { padding: 16px 8px; text-align: center; font-size: 0.8125rem; }
+.oc-sdk-list-empty { padding: ${len(16)} ${len(8)}; text-align: center; font-size: 0.8125rem; }
 
-.oc-sdk-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 40px 16px; text-align: center; }
+.oc-sdk-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: ${len(4)}; padding: ${len(40)} ${len(16)}; text-align: center; }
 .oc-sdk-empty-title { margin: 0; font-size: 0.8125rem; font-weight: 600; }
 .oc-sdk-empty-body { margin: 0; max-width: 32rem; font-size: 0.8125rem; }
-.oc-sdk-empty-action { margin-top: 12px; }
+.oc-sdk-empty-action { margin-top: ${len(12)}; }
 
 @keyframes oc-sdk-spin { to { transform: rotate(360deg); } }
-.oc-sdk-spinner { display: inline-flex; align-items: center; gap: 8px; font-size: 0.8125rem; }
-.oc-sdk-spinner-ring { width: 16px; height: 16px; border: 2px solid transparent; animation: oc-sdk-spin .8s linear infinite; }
-.oc-sdk-spinner[data-size="sm"] .oc-sdk-spinner-ring { width: 12px; height: 12px; }
+.oc-sdk-spinner { display: inline-flex; align-items: center; gap: ${len(8)}; font-size: 0.8125rem; }
+.oc-sdk-spinner-ring { width: ${len(16)}; height: ${len(16)}; border: 2px solid transparent; animation: oc-sdk-spin .8s linear infinite; }
+.oc-sdk-spinner[data-size="sm"] .oc-sdk-spinner-ring { width: ${len(12)}; height: ${len(12)}; }
 
-.oc-sdk-banner { display: flex; align-items: flex-start; gap: 12px; padding: 8px 12px; border: 1px solid transparent; }
-.oc-sdk-banner-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.oc-sdk-banner { display: flex; align-items: flex-start; gap: ${len(12)}; padding: ${len(8)} ${len(12)}; border: 1px solid transparent; }
+.oc-sdk-banner-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: ${len(2)}; }
 .oc-sdk-banner-title { font-size: 0.8125rem; font-weight: 500; }
 .oc-sdk-banner-body { font-size: 0.8125rem; }
 .oc-sdk-banner-action { flex: 0 0 auto; }
 
-.oc-sdk-separator { display: flex; align-items: center; gap: 8px; width: 100%; margin: 8px 0; font-size: 0.75rem; }
+.oc-sdk-separator { display: flex; align-items: center; gap: ${len(8)}; width: 100%; margin: ${len(8)} 0; font-size: 0.75rem; }
 .oc-sdk-separator::before, .oc-sdk-separator::after { content: ""; flex: 1 1 auto; height: 1px; }
 .oc-sdk-separator[data-labeled="false"]::after { display: none; }
-.oc-sdk-popup > .oc-sdk-separator { margin: 4px 0; }
+.oc-sdk-popup > .oc-sdk-separator { margin: ${len(4)} 0; }
 
-.oc-sdk-progress { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.oc-sdk-progress { display: flex; flex-direction: column; gap: ${len(4)}; min-width: 0; }
 .oc-sdk-progress-label { display: flex; justify-content: space-between; font-size: 0.75rem; font-variant-numeric: tabular-nums; }
-.oc-sdk-progress-track { height: 6px; overflow: hidden; }
+.oc-sdk-progress-track { height: ${len(6)}; overflow: hidden; }
 .oc-sdk-progress-fill { height: 100%; transform-origin: left; transition: transform 200ms ease-out; }
-.oc-sdk-progress-value { display: inline-flex; align-items: center; gap: 2px; }
+.oc-sdk-progress-value { display: inline-flex; align-items: center; gap: ${len(2)}; }
 .oc-sdk-progress[data-done="true"] .oc-sdk-progress-value { font-weight: 600; }
 
 .oc-sdk-menu { position: relative; display: inline-flex; }
 
 .oc-sdk-text { white-space: pre-wrap; overflow-wrap: anywhere; }
-.oc-sdk-text img { display: block; max-width: 100%; margin: 8px 0; }
+.oc-sdk-text img { display: block; max-width: 100%; margin: ${len(8)} 0; }
+
+/* Under a finger the controls reach the app's touch sizes: rows and options 44px like its sheets, every other
+   control at least 36px. Inputs keep 16px text, below which iOS zooms the page on focus. */
+@media (pointer: coarse) {
+  .oc-sdk-btn, .oc-sdk-input { height: ${len(40)}; }
+  .oc-sdk-btn[data-size="sm"], .oc-sdk-btn[data-size="xs"], .oc-sdk-trigger, .oc-sdk-tab, .oc-sdk-popup-search .oc-sdk-input { height: ${len(36)}; }
+  .oc-sdk-input, .oc-sdk-popup-search .oc-sdk-input { font-size: max(16px, 0.875rem); }
+  .oc-sdk-search-clear { width: ${len(36)}; height: ${len(36)}; right: 0; }
+  .oc-sdk-row, .oc-sdk-option { min-height: ${len(44)}; }
+  .oc-sdk-check { min-height: ${len(36)}; padding: ${len(8)} 0; }
+}
 `;
   var GUEST_UI_LOOK_CSS = `${THEME_VARS}
 .oc-sdk { color: ${fg}; font-family: ${font}; }
@@ -1717,7 +2259,7 @@ ${tone("success")}${tone("warning")}${tone("error")}${tone("info")}
 .oc-sdk-check-thumb { border-radius: 9999px; background: ${border}; transition: background 150ms ease-out; }
 .oc-sdk-check-thumb::after { border-radius: 9999px; background: ${bg}; transition: transform 150ms ease-out; }
 .oc-sdk-check[aria-checked="true"] .oc-sdk-check-thumb { background: ${primary}; }
-.oc-sdk-check[aria-checked="true"] .oc-sdk-check-thumb::after { transform: translateX(16px); }
+.oc-sdk-check[aria-checked="true"] .oc-sdk-check-thumb::after { transform: translateX(var(--oc-sdk-thumb-travel, 16px)); }
 .oc-sdk-check:focus-visible { box-shadow: none; }
 .oc-sdk-check:focus-visible .oc-sdk-check-box, .oc-sdk-check:focus-visible .oc-sdk-check-thumb { ${focusFill} }
 .oc-sdk-check-desc { color: ${muted}; }
@@ -2527,10 +3069,10 @@ ${GUEST_UI_LOOK_CSS}`;
   class ServiceError extends Error {
   }
   var FAILURE_TEXT = {
-    needsApproval: "Allow the DB Connect service in Settings → Extensions.",
-    paused: "The DB Connect extension is disabled in Settings.",
-    failed: "The DB Connect service crashed. It will restart on the next refresh.",
-    unreachable: "Could not reach the DB Connect service."
+    needsApproval: "Allow the Doris Explorer service in Settings → Extensions.",
+    paused: "Doris Explorer is disabled in Settings.",
+    failed: "The Doris Explorer service crashed. It will restart on the next refresh.",
+    unreachable: "Could not reach the Doris Explorer service."
   };
   var failureKey = (error) => {
     if (!(error instanceof HostRequestError))
@@ -2578,6 +3120,8 @@ ${GUEST_UI_LOOK_CSS}`;
     sqlOpen: false,
     explorerVisible: true,
     schemas: [],
+    catalogs: [],
+    catalog: "",
     treeReady: false,
     filter: "",
     expanded: new Set,
@@ -2596,13 +3140,16 @@ ${GUEST_UI_LOOK_CSS}`;
     pendingFor: null
   };
   var DB_TYPES = {
+    doris: { label: "Apache Doris", short: "DO", placeholder: "doris://reader:password@fe:9030/database" },
     postgres: { label: "PostgreSQL", short: "PG", placeholder: "postgres://user:pass@127.0.0.1:5432/db" },
     mongodb: { label: "MongoDB", short: "MG", placeholder: "mongodb://user:pass@127.0.0.1:27017/db" },
     redis: { label: "Redis", short: "RD", placeholder: "redis://:password@127.0.0.1:6379/0" }
   };
   var currentConnection = () => state.conns.find((c) => c.id === state.connId) ?? null;
-  var currentKind = () => currentConnection()?.kind ?? "postgres";
+  var currentKind = () => currentConnection()?.kind ?? "doris";
   var isPostgres = () => currentKind() === "postgres";
+  var isDoris = () => currentKind() === "doris";
+  var hasSql = () => isPostgres() || isDoris();
   var objectKindLabel = (kind) => ({ view: "VIEW", matview: "MV", collection: "COLL", keys: "KEYS", partitioned: "PART" })[kind];
   var el3 = (tag, cls, text) => {
     const node = document.createElement(tag);
@@ -3159,10 +3706,10 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
     ]
   }).then((v2) => v2 === true);
   var redisPanel = createRedisPanel({ svc, dialog, confirmDialog, toast });
-  function openMenu(anchor, items, { align = "right" } = {}) {
+  function openMenu(anchor, items2, { align = "right" } = {}) {
     closeMenu();
     const menu = el3("div", "menu");
-    for (const item of items) {
+    for (const item of items2) {
       if (item === "-") {
         menu.appendChild(el3("div", "msep"));
         continue;
@@ -3335,13 +3882,13 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
     const brand = el3("div", "brand");
     const explorerToggle = el3("button", "brand-toggle");
     explorerToggle.appendChild(dbLogo());
-    explorerToggle.title = "Show or hide Database Explorer";
-    explorerToggle.setAttribute("aria-label", "Show or hide Database Explorer");
+    explorerToggle.title = "Show or hide the object tree";
+    explorerToggle.setAttribute("aria-label", "Show or hide the object tree");
     explorerToggle.addEventListener("click", () => {
       state.explorerVisible = !state.explorerVisible;
       root.classList.toggle("explorer-hidden", !state.explorerVisible);
     });
-    brand.append(explorerToggle, el3("span", "brand-name", "Database Explorer"));
+    brand.append(explorerToggle, el3("span", "brand-name", "Doris Explorer"));
     top.appendChild(brand);
     const path = el3("span", "app-path");
     top.append(path, el3("span", "spacer"));
@@ -3362,7 +3909,7 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
     connection.addEventListener("click", () => openConnectionMenu(connection));
     sidebar.appendChild(connection);
     const explorerHead = el3("div", "explorer-head");
-    explorerHead.appendChild(el3("span", "section-title", "Database Explorer"));
+    explorerHead.appendChild(el3("span", "section-title", "Explorer"));
     const refresh = el3("button", "iconbtn", "⟳");
     refresh.title = "Refresh database schema";
     refresh.addEventListener("click", () => refreshTree());
@@ -3397,12 +3944,13 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
     icon2.appendChild(dbLogo());
     const copy = el3("span", "conn-copy");
     copy.appendChild(el3("span", "conn-name", conn?.name ?? "Add connection"));
-    copy.appendChild(el3("span", "conn-detail", conn ? `${DB_TYPES[conn.kind]?.label ?? "PostgreSQL"} · ${conn.host}:${conn.port}/${conn.database}` : "PostgreSQL · MongoDB · Redis"));
+    copy.appendChild(el3("span", "conn-detail", conn ? `${DB_TYPES[conn.kind]?.label ?? "PostgreSQL"} · ${conn.host}:${conn.port}/${conn.database}` : "Doris · PostgreSQL · MongoDB · Redis"));
     picker.append(icon2, copy);
     if (conn)
       picker.appendChild(el3("span", "online"));
     picker.appendChild(el3("span", "chevron", "▼"));
-    root._path.textContent = conn ? `${conn.database || conn.name}${state.table ? ` / ${state.table.schema}` : ""}` : "Database Explorer";
+    const scope = isDoris() ? state.catalog : conn?.database;
+    root._path.textContent = conn ? [scope || conn.name, state.table?.schema].filter(Boolean).join(" / ") : "Doris Explorer";
     root.classList.toggle("explorer-hidden", !state.explorerVisible);
     renderObjectTabs();
     renderWorkspaceTabs();
@@ -3447,7 +3995,7 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
       });
       objectTabsEl.appendChild(tab);
     }
-    if (state.sqlOpen && isPostgres()) {
+    if (state.sqlOpen && hasSql()) {
       const tab = el3("div", `objtab${state.tab === "sql" ? " on" : ""}`);
       tab.tabIndex = 0;
       tab.setAttribute("role", "button");
@@ -3469,7 +4017,7 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
       });
       objectTabsEl.appendChild(tab);
     }
-    if (isPostgres()) {
+    if (hasSql()) {
       const add = el3("button", "objtab new", "+");
       add.title = "New SQL console";
       add.addEventListener("click", () => openSqlConsole());
@@ -3478,12 +4026,12 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
   }
   function renderWorkspaceTabs() {
     workspaceTabsEl.innerHTML = "";
-    const items = [
+    const items2 = [
       ["data", "▦  Data"],
-      ...isPostgres() ? [["sql", "›_  SQL"]] : [],
+      ...hasSql() ? [["sql", "›_  SQL"]] : [],
       ["structure", "☷  Structure"]
     ];
-    for (const [view, label] of items) {
+    for (const [view, label] of items2) {
       const active2 = view === "sql" ? state.tab === "sql" : state.tab === "tree" && state.mode === "data" && state.tableView === view;
       const button2 = el3("button", `wtab${active2 ? " on" : ""}`, label);
       if (view !== "sql" && !state.table) {
@@ -3504,8 +4052,8 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
     workspaceTabsEl.appendChild(el3("span", "hint", "Ctrl/⌘+K — Find objects"));
   }
   function openSqlConsole() {
-    if (!isPostgres()) {
-      toast("info", "The SQL console is available only for PostgreSQL.");
+    if (!hasSql()) {
+      toast("info", "The SQL console is available for PostgreSQL and Doris.");
       return;
     }
     state.sqlOpen = true;
@@ -3533,7 +4081,7 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
       statusEl.appendChild(s);
     }
     const total = sqlActive ? state.sqlResult?.rowCount : state.table?.page?.total;
-    const unit = sqlActive || isPostgres() ? plural(total, "row") : currentKind() === "mongodb" ? plural(total, "document") : plural(total, "key");
+    const unit = sqlActive || hasSql() ? plural(total, "row") : currentKind() === "mongodb" ? plural(total, "document") : plural(total, "key");
     if (typeof total === "number")
       statusEl.appendChild(el3("span", "s", `${fmtInt(total)} ${unit}`));
     statusEl.appendChild(el3("span", "s end", sqlActive ? "SQL console" : state.tableView === "structure" ? "Schema" : "Ready"));
@@ -3543,12 +4091,12 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
       toast("info", "Connect to a database first.");
       return;
     }
-    const items = [];
+    const items2 = [];
     for (const schema of state.schemas) {
       for (const t of schema.tables)
-        items.push({ schema: schema.name, table: t });
+        items2.push({ schema: schema.name, table: t });
     }
-    let filtered = items.slice(0, 50);
+    let filtered = items2.slice(0, 50);
     let sel = 0;
     const overlay = el3("div", "overlay");
     const box = el3("div", "dialog pal");
@@ -3583,7 +4131,7 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
     };
     const applyFilter = () => {
       const q = input.value.trim().toLowerCase();
-      filtered = (q ? items.filter((x) => `${x.schema}.${x.table.name}`.toLowerCase().includes(q)) : items).slice(0, 50);
+      filtered = (q ? items2.filter((x) => `${x.schema}.${x.table.name}`.toLowerCase().includes(q)) : items2).slice(0, 50);
       sel = 0;
       paint();
     };
@@ -3955,10 +4503,21 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
   }
   function renderTree() {
     treeEl.innerHTML = "";
+    if (isDoris() && state.catalogs.length) {
+      const select = el3("select");
+      select.title = "Doris catalog";
+      select.style.cssText = "margin:6px; color:inherit; background:var(--oc-bg,#202020);";
+      for (const name of state.catalogs)
+        select.add(new Option(name, name));
+      select.value = state.catalog;
+      select.disabled = !state.treeReady;
+      select.onchange = () => refreshTree(select.value);
+      treeEl.appendChild(select);
+    }
     const search = el3("div", "search");
     const input = el3("input");
     input.type = "text";
-    input.placeholder = "Search objects…";
+    input.placeholder = isDoris() ? "Search DBs & loaded objects…" : "Search objects…";
     input.value = state.filter;
     input.addEventListener("input", () => {
       state.filter = input.value;
@@ -3989,16 +4548,16 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
     const filter = state.filter.trim().toLowerCase();
     const conn = state.conns.find((c) => c.id === state.connId);
     if (!state.conns.length) {
-      list.appendChild(el3("div", "empty", "No connections. Add PostgreSQL, MongoDB, or Redis using the ⚙ button."));
+      list.appendChild(el3("div", "empty", "No connections. Use ⚙ to add a database."));
       return;
     }
     if (conn) {
       const dbroot = el3("div", "dbroot");
       const icon2 = el3("span", "dbicon");
       icon2.appendChild(dbLogo());
-      dbroot.append(icon2, el3("span", "online"), el3("span", "dbname", conn.database || conn.name));
+      dbroot.append(icon2, el3("span", "online"), el3("span", "dbname", isDoris() ? conn.name : conn.database || conn.name));
       if (state.treeReady)
-        dbroot.appendChild(el3("span", "dbcount", currentKind() === "mongodb" ? `${state.schemas.length} ${plural(state.schemas.length, "database")}` : currentKind() === "redis" ? "keys" : `${state.schemas.length} ${plural(state.schemas.length, "schema")}`));
+        dbroot.appendChild(el3("span", "dbcount", isDoris() || currentKind() === "mongodb" ? `${state.schemas.length} ${plural(state.schemas.length, "database")}` : currentKind() === "redis" ? "keys" : `${state.schemas.length} ${plural(state.schemas.length, "schema")}`));
       list.appendChild(dbroot);
     }
     if (!state.treeReady) {
@@ -4013,17 +4572,19 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
     for (const schema of state.schemas) {
       const schemaMatches = schema.name.toLowerCase().includes(filter);
       const tables = schema.tables.filter((t) => !filter || schemaMatches || t.name.toLowerCase().includes(filter));
-      if (!tables.length)
+      if (!tables.length && !(isDoris() && schemaMatches))
         continue;
-      shownTables += tables.length;
+      shownTables += tables.length || 1;
       const open = !!filter || state.expanded.has(schema.name);
       const block = el3("div", "schema" + (open ? " open" : ""));
       const head = el3("div", "head");
       head.appendChild(el3("span", "chev", "▸"));
       head.appendChild(el3("span", "schemaicon", "▱"));
       head.appendChild(el3("span", null, schema.name));
-      head.appendChild(el3("span", "count", `${tables.length}`));
+      head.appendChild(el3("span", "count", schema.lazy ? "…" : `${tables.length}`));
       head.addEventListener("click", () => {
+        if (schema.lazy)
+          return loadDorisTables(schema);
         if (state.expanded.has(schema.name))
           state.expanded.delete(schema.name);
         else
@@ -4032,6 +4593,8 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
       });
       block.appendChild(head);
       if (open) {
+        if (!tables.length)
+          block.appendChild(el3("div", "trow", schema.loading ? "Loading…" : schema.lazy ? "Click database to load" : "Empty database"));
         for (const t of tables) {
           const active2 = state.tab === "tree" && state.mode === "data" && state.table?.schema === schema.name && state.table?.name === t.name;
           const row = el3("div", `trow${active2 ? " on" : ""}`);
@@ -4044,6 +4607,8 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
           meta.textContent = t.approxRows !== null && t.approxRows >= 0 ? fmtCount(t.approxRows) : "";
           row.appendChild(meta);
           row.title = `${schema.name}.${t.name} — ${t.columns.length} ${plural(t.columns.length, "column")}${t.primaryKey ? `, PK: ${t.primaryKey}` : ", no PK"}`;
+          if (isDoris())
+            row.title = `${state.catalog}.${schema.name}.${t.name} · ${t.kind}`;
           row.addEventListener("click", () => openTable(schema.name, t.name));
           block.appendChild(row);
         }
@@ -4056,7 +4621,7 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
   var fmtCount = (n) => n >= 1e6 ? (n / 1e6).toFixed(1).replace(/\.0$/, "") + "M" : n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : String(n);
   var fmtInt = (n) => Number(n).toLocaleString("en-US");
   var plural = (n, singular, pluralForm) => n === 1 ? singular : pluralForm ?? `${singular}s`;
-  var colsKey = () => `${state.connId}:${pendingKeyFor(state.table)}`;
+  var colsKey = () => `${state.connId}:${isDoris() ? `${state.catalog}:` : ""}${pendingKeyFor(state.table)}`;
   async function loadColsPrefs() {
     try {
       const stored = await host.storage.get("tablecols").catch(() => {
@@ -4106,9 +4671,9 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
     const next = el3("button", "iconbtn", "›");
     const from = page.total === 0 ? 0 : page.offset + 1;
     const to = page.offset + page.rowCount;
-    pager.append(prev, el3("span", null, `${fmtInt(from)}–${fmtInt(to)} / ${fmtInt(page.total)}`), next);
+    pager.append(prev, el3("span", null, `${fmtInt(from)}–${fmtInt(to)}${page.total == null ? " +" : ` / ${fmtInt(page.total)}`}`), next);
     prev.disabled = page.offset <= 0;
-    next.disabled = page.offset + page.rowCount >= page.total;
+    next.disabled = page.total != null && page.offset + page.rowCount >= page.total;
     prev.title = "Previous page";
     next.title = "Next page";
     prev.addEventListener("click", () => reloadTable(page.offset - page.limit));
@@ -4186,6 +4751,10 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
     viewEl.appendChild(bar);
     if (page && t.filter)
       viewEl.appendChild(buildFilterBar(page, t.filter));
+    if (page?.previewError) {
+      viewEl.appendChild(el3("div", "empty", `Preview failed: ${page.previewError}`));
+      return;
+    }
     if (!page) {
       const skel = el3("div");
       renderSkeletons(skel, 8);
@@ -4247,7 +4816,9 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
       }));
     }
     const footer = el3("div", "datafoot");
-    if (!page.pk)
+    if (isDoris())
+      footer.appendChild(el3("span", "notice", "Doris · read-only"));
+    else if (!page.pk)
       footer.appendChild(el3("span", "notice", "No PK — read-only"));
     else if (currentKind() === "redis")
       footer.appendChild(el3("span", null, "Double-click a key to open Key Editor"));
@@ -4264,6 +4835,52 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
   function findTableMeta(schema, name) {
     return state.schemas.find((item) => item.name === schema)?.tables.find((item) => item.name === name) ?? null;
   }
+  function chatButton(label, text) {
+    const button2 = el3("button", "iconbtn", label);
+    button2.title = "Append to the chat draft for review";
+    button2.onclick = async () => {
+      const draft = `
+` + text() + `
+`;
+      if (draft.length > GUEST_COMPOSE_TEXT_MAX)
+        return toast("info", "Too large for chat. Select fewer columns or limit the query.");
+      await host.compose({ text: draft, mode: "append" }).catch((error) => toast("error", error.message));
+    };
+    return button2;
+  }
+  var dorisName = (name) => "`" + name.replaceAll("`", "``") + "`";
+  var dorisContext = () => isDoris() ? { catalog: state.catalog, schema: state.table?.schema } : {};
+  function dorisStructure(info, t, meta) {
+    const name = dorisName(t.name);
+    const kind = meta.kind === "matview" ? "MATERIALIZED VIEW" : meta.kind.toUpperCase();
+    const actions = [["DDL", `SHOW CREATE ${kind} ${name}`]];
+    if (meta.kind === "table" && state.catalog === "internal")
+      actions.push(["Partitions", `SHOW PARTITIONS FROM ${name}`]);
+    for (const [label, sql] of actions) {
+      const button2 = el3("button", "iconbtn", label);
+      button2.onclick = async () => {
+        try {
+          const body = { connection: state.connId, ...dorisContext(), sql, limit: 500 };
+          const r = await svc("POST", "/query", { body });
+          if (state.table !== t)
+            return;
+          const text = label === "DDL" ? r.rows[0]?.[1] ?? "No DDL returned." : [r.columns, ...r.rows].map((row) => row.join("\t")).join(`
+`);
+          dialog({
+            title: `${t.name} · ${label}${r.truncated ? " (first 500)" : ""}`,
+            build: (body2) => body2.appendChild(plainPre(text)),
+            actions: [{ label: "Copy", onClick: () => host.writeClipboard(text) }, { label: "Close", value: null }]
+          });
+        } catch (error) {
+          showBanner(error.message);
+        }
+      };
+      info.appendChild(button2);
+    }
+    info.appendChild(chatButton("Schema → chat", () => `Doris ${state.catalog}.${t.schema}.${t.name} (${kind})
+` + meta.columns.map((c) => `${c.name} ${c.type}${c.key ? " KEY" : ""}${c.nullable ? "" : " NOT NULL"}`).join(`
+`)));
+  }
   function renderStructure() {
     viewEl.innerHTML = "";
     const t = state.table;
@@ -4273,7 +4890,10 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
     const info = el3("div", "structure-meta");
     info.appendChild(el3("span", "pill", meta.kind === "matview" ? "MATERIALIZED VIEW" : meta.kind.toUpperCase()));
     info.appendChild(el3("span", null, `${meta.columns.length} ${plural(meta.columns.length, "column")}`));
-    info.appendChild(el3("span", null, meta.primaryKey ? `PK: ${meta.primaryKey}` : "No primary key"));
+    if (isDoris())
+      dorisStructure(info, t, meta);
+    else
+      info.appendChild(el3("span", null, meta.primaryKey ? `PK: ${meta.primaryKey}` : "No primary key"));
     if (meta.approxRows !== null && meta.approxRows >= 0)
       info.appendChild(el3("span", null, `≈ ${fmtCount(meta.approxRows)} ${plural(meta.approxRows, "row")}`));
     viewEl.appendChild(info);
@@ -4294,6 +4914,8 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
       const key = el3("td");
       if (column.pk)
         key.appendChild(el3("span", "keypill", "PRIMARY KEY"));
+      if (column.key)
+        key.appendChild(el3("span", "keypill", "KEY"));
       row.appendChild(key);
       table.appendChild(row);
     }
@@ -4302,7 +4924,7 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
     const footer = el3("div", "datafoot");
     footer.appendChild(el3("span", null, `${t.schema}.${t.name}`));
     footer.appendChild(el3("span", "spacer"));
-    footer.appendChild(el3("span", null, currentKind() === "postgres" ? "pg_catalog metadata" : currentKind() === "mongodb" ? "Fields from the current document page" : "Redis metadata"));
+    footer.appendChild(el3("span", null, isDoris() ? "Distribution and key model in DDL" : currentKind() === "postgres" ? "pg_catalog metadata" : currentKind() === "mongodb" ? "Fields from the current document page" : "Redis metadata"));
     viewEl.appendChild(footer);
   }
   function renderWelcome() {
@@ -4312,9 +4934,9 @@ table.grid { border-collapse: collapse; width: 100%; font: 10.5px/1.45 var(--oc-
     logo.appendChild(dbLogo());
     welcome.appendChild(logo);
     welcome.appendChild(el3("h2", null, state.conns.length ? "Select an object in Explorer" : "Add a connection"));
-    welcome.appendChild(el3("p", null, state.conns.length ? isPostgres() ? "Open a table on the left or create an SQL console. The tree stays in place when you switch between objects." : currentKind() === "mongodb" ? "Select a collection to browse and edit documents. Double-click a field, or use the document inspector for Form and canonical JSON editing." : "Open keys on the left to browse Redis keys. Double-click a key to edit its value, entries, TTL, or lifecycle." : "Use a separate DSN for each PostgreSQL, MongoDB, or Redis connection."));
+    welcome.appendChild(el3("p", null, state.conns.length ? hasSql() ? "Open a table on the left or create an SQL console. The tree stays in place when you switch between objects." : currentKind() === "mongodb" ? "Select a collection to browse and edit documents. Double-click a field, or use the document inspector for Form and canonical JSON editing." : "Open keys on the left to browse Redis keys. Double-click a key to edit its value, entries, TTL, or lifecycle." : "Add Apache Doris, PostgreSQL, MongoDB or Redis using a connection URL."));
     const actions = el3("div", "welcome-actions");
-    if (!state.conns.length || isPostgres()) {
+    if (!state.conns.length || hasSql()) {
       const primary2 = el3("button", "btn primary", state.conns.length ? "New SQL console" : "Add connection");
       primary2.addEventListener("click", () => state.conns.length ? openSqlConsole() : connectionsDialog());
       actions.appendChild(primary2);
@@ -4637,7 +5259,10 @@ limit 100`],
     const box = el3("div", "sqlbox");
     box.style.position = "relative";
     const chips = el3("div", "chips");
-    for (const [label, tpl] of SQL_TEMPLATES) {
+    const templates = isDoris() ? SQL_TEMPLATES.slice(0, 3) : SQL_TEMPLATES;
+    if (isDoris() && state.table)
+      templates.unshift(["Preview", `SELECT * FROM ${dorisName(state.table.schema)}.${dorisName(state.table.name)} LIMIT 100`]);
+    for (const [label, tpl] of templates) {
       const b = el3("button", null, label);
       b.title = "Insert template";
       b.addEventListener("click", () => insertTemplate(tpl));
@@ -4651,6 +5276,9 @@ limit 100`],
 SELECT/WITH/EXPLAIN are read-only.
 Other statements require confirmation.`;
     textarea.value = state.sql;
+    if (isDoris())
+      textarea.placeholder = `Read-only · SELECT, WITH, SHOW, DESC, EXPLAIN
+One statement · up to 200 rows`;
     textarea.spellcheck = false;
     const sync = () => {
       pre.innerHTML = highlightSql(textarea.value) + `
@@ -4684,10 +5312,12 @@ Other statements require confirmation.`;
     run.addEventListener("click", () => runSql());
     run.disabled = state.sqlBusy;
     const explain = el3("button", "btn", "Explain");
-    explain.title = "EXPLAIN ANALYZE for a SELECT query";
+    explain.title = isDoris() ? "EXPLAIN for a SELECT query" : "EXPLAIN ANALYZE for a SELECT query";
     explain.disabled = state.sqlBusy;
     explain.addEventListener("click", () => runExplain());
     bar.append(run, explain, el3("span", "sqlmeta", state.sqlBusy ? "Running…" : "Ctrl/⌘+Enter"));
+    if (isDoris())
+      bar.appendChild(el3("span", "sqlmeta", [state.catalog, state.table?.schema || state.catalog === "internal" && currentConnection()?.database].filter(Boolean).join(".")));
     box.append(bar, chips, editor);
     const result = el3("div");
     result.style.cssText = "flex:1; min-height:0; display:flex; flex-direction:column;";
@@ -4829,6 +5459,8 @@ Other statements require confirmation.`;
     const meta = el3("div", "sqlmeta");
     meta.style.padding = "4px 10px";
     meta.textContent = r.command === "SELECT" || r.rows.length ? `${fmtInt(r.rowCount)} ${plural(r.rowCount, "row")} · ${r.ms} ms` : `Done: ${r.command || "OK"} · ${fmtInt(r.rowCount)} ${plural(r.rowCount, "row")} affected · ${r.ms} ms`;
+    if (r.truncated)
+      meta.textContent += " · truncated";
     result.appendChild(meta);
     const isPlan = r.columns.length === 1 && /QUERY PLAN/i.test(r.columns[0]);
     const holder = el3("div");
@@ -4867,6 +5499,8 @@ Other statements require confirmation.`;
 `), "text/csv");
     });
     bar.append(el3("span", "spacer"), copy, dl);
+    if (isDoris())
+      bar.appendChild(chatButton("Results → chat", () => JSON.stringify({ columns: r.columns, rows: r.rows, truncated: r.truncated })));
     holder.appendChild(bar);
     if (state.sqlViewMode === "json") {
       const fakePage = { columns: r.columns, columnMeta: r.columns.map((c) => ({ name: c, type: "" })), rows: r.rows.slice(0, 200), pk: null };
@@ -4925,16 +5559,26 @@ Other statements require confirmation.`;
     if (!state.conns.some((c) => c.id === state.connId))
       state.connId = state.conns[0]?.id ?? null;
   }
+  function invalidateSql() {
+    state.sqlRunId += 1;
+    state.sqlBusy = false;
+    state.sqlResult = null;
+  }
+  function activateTable(table) {
+    if (isDoris() && state.table?.schema !== table?.schema)
+      invalidateSql();
+    state.table = table;
+  }
   function resetWorkspace() {
+    state.catalog = "";
+    state.catalogs = [];
     state.openTables = [];
     state.table = null;
     state.tab = "tree";
     state.mode = "tree";
     state.tableView = "data";
     state.sqlOpen = false;
-    state.sqlRunId += 1;
-    state.sqlBusy = false;
-    state.sqlResult = null;
+    invalidateSql();
     clearPending();
   }
   async function selectConnection(id) {
@@ -4960,31 +5604,82 @@ Other statements require confirmation.`;
     }
     render();
   }
-  async function refreshTree() {
-    if (!state.connId)
+  async function refreshTree(catalog = state.catalog) {
+    if (!state.connId || !state.treeReady)
       return;
+    const connection = state.connId;
     state.treeReady = false;
     renderTree();
     try {
-      await loadTree();
-      render();
+      await loadTree(catalog);
+      if (state.connId === connection)
+        render();
     } catch (error) {
+      if (state.connId !== connection)
+        return;
       showBanner(error.message);
       renderTree();
     }
   }
-  async function loadTree() {
+  async function loadDorisTables(schema) {
+    if (schema.loading)
+      return;
+    schema.loading = true;
+    state.expanded.add(schema.name);
+    renderTreeList();
+    try {
+      const query = { connection: state.connId, catalog: state.catalog, schema: schema.name };
+      const data = await svc("GET", "/doris/tables", { query });
+      schema.tables = data.tables;
+      schema.lazy = false;
+      for (const t of schema.tables) {
+        const tab = state.openTables.find((item) => item.schema === schema.name && item.name === t.name);
+        if (tab?.page)
+          t.columns = tab.page.columnMeta;
+      }
+    } catch (error) {
+      if (state.schemas.includes(schema))
+        showBanner(error.message);
+    } finally {
+      schema.loading = false;
+      if (state.schemas.includes(schema))
+        renderTreeList();
+    }
+  }
+  async function loadTree(catalog = state.catalog) {
     if (!state.connId) {
       state.treeReady = true;
       return;
     }
     const connection = state.connId;
     try {
-      const data = await svc("GET", "/introspect", { query: { connection } });
-      if (state.connId !== connection)
+      const previousCatalog = state.catalog;
+      const data = await svc("GET", "/introspect", { query: { connection, catalog } });
+      if (state.connId !== connection || state.catalog !== previousCatalog)
         return;
+      const switching = isDoris() && previousCatalog && previousCatalog !== data.catalog;
+      if (switching) {
+        resetWorkspace();
+        state.expanded.clear();
+        state.filter = "";
+      }
       state.schemas = data.schemas ?? [];
       state.treeReady = true;
+      if (isDoris()) {
+        state.catalogs = data.catalogs;
+        state.catalog = data.catalog;
+        if (switching)
+          render();
+        const preferred = data.catalog === "internal" ? currentConnection().database : "";
+        for (const schema of state.schemas) {
+          if (schema.name === preferred || state.expanded.has(schema.name) || state.openTables.some((t) => t.schema === schema.name)) {
+            await loadDorisTables(schema);
+            if (connection !== state.connId || data.catalog !== state.catalog)
+              return;
+          }
+        }
+        return;
+      }
       if (!state.expanded.size) {
         const preferred = state.schemas.find((s) => s.name === "public") ?? state.schemas[0];
         if (preferred)
@@ -5031,7 +5726,7 @@ Other statements require confirmation.`;
       next = { schema, name, page: null, filter: null };
       state.openTables.push(next);
     }
-    state.table = next;
+    activateTable(next);
     state.tab = "tree";
     state.mode = "data";
     state.tableView = "data";
@@ -5054,7 +5749,7 @@ Other statements require confirmation.`;
     state.openTables.splice(index, 1);
     let selectedTable = null;
     if (current) {
-      state.table = state.openTables[Math.min(index, state.openTables.length - 1)] ?? null;
+      activateTable(state.openTables[Math.min(index, state.openTables.length - 1)] ?? null);
       selectedTable = state.table;
       state.mode = state.table ? "data" : "tree";
       state.tableView = "data";
@@ -5083,6 +5778,7 @@ Other statements require confirmation.`;
       schema: t.schema,
       table: t.name,
       offset: String(offset),
+      catalog: state.catalog,
       limit: "100"
     };
     if (order) {
@@ -5091,7 +5787,7 @@ Other statements require confirmation.`;
         query.desc = previous.desc ? "0" : "1";
       else
         query.desc = "0";
-    } else if (previous) {
+    } else if (previous && !previous.previewError) {
       query.order = previous.order;
       query.desc = previous.desc ? "1" : "0";
     }
@@ -5109,8 +5805,16 @@ Other statements require confirmation.`;
       const page = await svc("GET", "/table", { query });
       if (t.requestId !== requestId || state.connId !== connection || !state.openTables.includes(t))
         return true;
+      if (order && page.previewError && previous && !previous.previewError) {
+        throw new Error(`Sort failed: ${page.previewError}`);
+      }
       t.loading = false;
       t.page = page;
+      if (isDoris()) {
+        const meta = findTableMeta(t.schema, t.name);
+        if (meta)
+          meta.columns = page.columnMeta;
+      }
       if (currentKind() === "mongodb") {
         const meta = findTableMeta(t.schema, t.name);
         if (meta) {
@@ -5124,7 +5828,7 @@ Other statements require confirmation.`;
       t.loading = false;
       failure = error.message;
     }
-    if (state.table === t && state.mode === "data") {
+    if (state.table === t && state.mode === "data" && state.tab === "tree") {
       render();
       if (failure)
         showBanner(failure);
@@ -5138,7 +5842,7 @@ Other statements require confirmation.`;
     const connection = state.connId;
     const table = state.table;
     const runId = ++state.sqlRunId;
-    const readOnly = /^(select|with|explain|table|show|values)\b/i.test(sql);
+    const readOnly = isDoris() || /^(select|with|explain|table|show|values)\b/i.test(sql);
     state.sqlBusy = true;
     if (viewEl._run)
       viewEl._run.disabled = true;
@@ -5152,7 +5856,9 @@ ${sql.slice(0, 200)}${sql.length > 200 ? "…" : ""}`);
         if (!ok || runId !== state.sqlRunId || connection !== state.connId)
           return;
       }
-      const result = readOnly ? await svc("POST", "/query", { body: { connection, sql, limit: 200 } }) : await svc("POST", "/execute", { body: { connection, sql } });
+      state.sqlResult = null;
+      renderSqlResult();
+      const result = readOnly ? await svc("POST", "/query", { body: { connection, ...dorisContext(), sql, limit: 200 } }) : await svc("POST", "/execute", { body: { connection, sql } });
       if (runId !== state.sqlRunId || connection !== state.connId)
         return;
       state.sqlResult = result;
@@ -5181,6 +5887,8 @@ ${sql.slice(0, 200)}${sql.length > 200 ? "…" : ""}`);
     const sql = state.sql.trim().replace(/;+\s*$/, "");
     if (!sql || state.sqlBusy)
       return;
+    state.sqlResult = null;
+    renderSqlResult();
     if (!/^(select|with)\b/i.test(sql)) {
       toast("info", "Explain is available for SELECT queries.");
       return;
@@ -5194,7 +5902,7 @@ ${sql.slice(0, 200)}${sql.length > 200 ? "…" : ""}`);
       viewEl._explain.disabled = true;
     try {
       const result = await svc("POST", "/query", {
-        body: { connection, sql: `explain analyze ${sql}`, limit: 200 }
+        body: { connection, ...dorisContext(), sql: isDoris() ? `EXPLAIN ${sql}` : `explain analyze ${sql}`, limit: 200 }
       });
       if (runId !== state.sqlRunId || connection !== state.connId)
         return;
@@ -6677,7 +7385,7 @@ Successful documents were removed. The entries above remain pending; no conflict
         nameLabel.appendChild(nameInput);
         const dsnLabel = el3("label", "fld", "DSN");
         const dsnInput = el3("input");
-        dsnInput.type = "text";
+        dsnInput.type = "password";
         dsnInput.spellcheck = false;
         dsnLabel.appendChild(dsnInput);
         const add = el3("button", "btn primary", "Test and add");
@@ -6686,6 +7394,7 @@ Successful documents were removed. The entries above remain pending; no conflict
         const paint = () => {
           const type = DB_TYPES[selectedKind];
           heading.textContent = type.label;
+          note.textContent = selectedKind === "doris" ? "Use a SELECT-only account. FE port 9030. DSNs are saved locally in plain text. Append ?ssl=true for TLS." : "The connection will be tested before saving.";
           dsnInput.placeholder = type.placeholder;
           for (const button2 of tabs.children) {
             const active2 = button2.dataset.kind === selectedKind;

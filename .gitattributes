@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.png binary
+panel/main.js linguist-generated=true
+service/main.js linguist-generated=true -whitespace
+THIRD_PARTY_NOTICES.txt linguist-generated=true -whitespace
+icon.svg linguist-generated=true

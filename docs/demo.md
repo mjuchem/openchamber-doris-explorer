@@ -4,11 +4,9 @@ The demo starts PostgreSQL, MongoDB, and Valkey with sample application data. It
 
 ## Start
 
-Requirements: Docker with the Compose plugin.
+Requirements: Docker with the Compose plugin. Run these commands from the root of this repository.
 
 ```bash
-git clone https://github.com/DeoEsor/openchamber-database-explorer.git
-cd openchamber-database-explorer
 docker compose up -d --wait
 sh ./demo/seed-valkey.sh
 ```
@@ -17,7 +15,7 @@ PostgreSQL and MongoDB seed scripts run automatically when their data volumes ar
 
 ## Connections
 
-Add these DSNs in Database Explorer:
+Add these DSNs in Doris Explorer:
 
 | Type | Name suggestion | DSN |
 | --- | --- | --- |

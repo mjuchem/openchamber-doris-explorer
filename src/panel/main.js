@@ -1,5 +1,5 @@
-// DB Connect panel: PostgreSQL, MongoDB and Redis explorer.
-import { connectHost, HostRequestError } from "@openchamber/sdk";
+// Doris Explorer panel.
+import { connectHost, HostRequestError, GUEST_COMPOSE_TEXT_MAX } from "@openchamber/sdk";
 import { applyHostReady, GUEST_UI_LOOK_CSS } from "@openchamber/sdk/ui";
 import { createRedisPanel, REDIS_EDITOR_CSS } from "./redis-editor.js";
 
@@ -10,10 +10,10 @@ const host = connectHost();
 class ServiceError extends Error {}
 
 const FAILURE_TEXT = {
-  needsApproval: "Allow the DB Connect service in Settings → Extensions.",
-  paused: "The DB Connect extension is disabled in Settings.",
-  failed: "The DB Connect service crashed. It will restart on the next refresh.",
-  unreachable: "Could not reach the DB Connect service.",
+  needsApproval: "Allow the Doris Explorer service in Settings → Extensions.",
+  paused: "Doris Explorer is disabled in Settings.",
+  failed: "The Doris Explorer service crashed. It will restart on the next refresh.",
+  unreachable: "Could not reach the Doris Explorer service.",
 };
 
 const failureKey = (error) => {
@@ -63,6 +63,8 @@ const state = {
   sqlOpen: false,
   explorerVisible: true,
   schemas: [],
+  catalogs: [],
+  catalog: "",
   treeReady: false,
   filter: "",
   expanded: new Set(),
@@ -82,13 +84,16 @@ const state = {
 };
 
 const DB_TYPES = {
+  doris: { label: "Apache Doris", short: "DO", placeholder: "doris://reader:password@fe:9030/database" },
   postgres: { label: "PostgreSQL", short: "PG", placeholder: "postgres://user:pass@127.0.0.1:5432/db" },
   mongodb: { label: "MongoDB", short: "MG", placeholder: "mongodb://user:pass@127.0.0.1:27017/db" },
   redis: { label: "Redis", short: "RD", placeholder: "redis://:password@127.0.0.1:6379/0" },
 };
 const currentConnection = () => state.conns.find((c) => c.id === state.connId) ?? null;
-const currentKind = () => currentConnection()?.kind ?? "postgres";
+const currentKind = () => currentConnection()?.kind ?? "doris";
 const isPostgres = () => currentKind() === "postgres";
+const isDoris = () => currentKind() === "doris";
+const hasSql = () => isPostgres() || isDoris();
 const objectKindLabel = (kind) => ({ view: "VIEW", matview: "MV", collection: "COLL", keys: "KEYS", partitioned: "PART" })[kind];
 
 // ---------- helpers ----------
@@ -838,13 +843,13 @@ function buildChrome() {
   const brand = el("div", "brand");
   const explorerToggle = el("button", "brand-toggle");
   explorerToggle.appendChild(dbLogo());
-  explorerToggle.title = "Show or hide Database Explorer";
-  explorerToggle.setAttribute("aria-label", "Show or hide Database Explorer");
+  explorerToggle.title = "Show or hide the object tree";
+  explorerToggle.setAttribute("aria-label", "Show or hide the object tree");
   explorerToggle.addEventListener("click", () => {
     state.explorerVisible = !state.explorerVisible;
     root.classList.toggle("explorer-hidden", !state.explorerVisible);
   });
-  brand.append(explorerToggle, el("span", "brand-name", "Database Explorer"));
+  brand.append(explorerToggle, el("span", "brand-name", "Doris Explorer"));
   top.appendChild(brand);
   const path = el("span", "app-path");
   top.append(path, el("span", "spacer"));
@@ -868,7 +873,7 @@ function buildChrome() {
   sidebar.appendChild(connection);
 
   const explorerHead = el("div", "explorer-head");
-  explorerHead.appendChild(el("span", "section-title", "Database Explorer"));
+  explorerHead.appendChild(el("span", "section-title", "Explorer"));
   const refresh = el("button", "iconbtn", "⟳");
   refresh.title = "Refresh database schema";
   refresh.addEventListener("click", () => refreshTree());
@@ -906,14 +911,15 @@ function updateChrome() {
   icon.appendChild(dbLogo());
   const copy = el("span", "conn-copy");
   copy.appendChild(el("span", "conn-name", conn?.name ?? "Add connection"));
-  copy.appendChild(el("span", "conn-detail", conn ? `${DB_TYPES[conn.kind]?.label ?? "PostgreSQL"} · ${conn.host}:${conn.port}/${conn.database}` : "PostgreSQL · MongoDB · Redis"));
+  copy.appendChild(el("span", "conn-detail", conn ? `${DB_TYPES[conn.kind]?.label ?? "PostgreSQL"} · ${conn.host}:${conn.port}/${conn.database}` : "Doris · PostgreSQL · MongoDB · Redis"));
   picker.append(icon, copy);
   if (conn) picker.appendChild(el("span", "online"));
   picker.appendChild(el("span", "chevron", "▼"));
 
+  const scope = isDoris() ? state.catalog : conn?.database;
   root._path.textContent = conn
-    ? `${conn.database || conn.name}${state.table ? ` / ${state.table.schema}` : ""}`
-    : "Database Explorer";
+    ? [scope || conn.name, state.table?.schema].filter(Boolean).join(" / ")
+    : "Doris Explorer";
   root.classList.toggle("explorer-hidden", !state.explorerVisible);
   renderObjectTabs();
   renderWorkspaceTabs();
@@ -958,7 +964,7 @@ function renderObjectTabs() {
     });
     objectTabsEl.appendChild(tab);
   }
-  if (state.sqlOpen && isPostgres()) {
+  if (state.sqlOpen && hasSql()) {
     const tab = el("div", `objtab${state.tab === "sql" ? " on" : ""}`);
     tab.tabIndex = 0;
     tab.setAttribute("role", "button");
@@ -978,7 +984,7 @@ function renderObjectTabs() {
     });
     objectTabsEl.appendChild(tab);
   }
-  if (isPostgres()) {
+  if (hasSql()) {
     const add = el("button", "objtab new", "+");
     add.title = "New SQL console";
     add.addEventListener("click", () => openSqlConsole());
@@ -990,7 +996,7 @@ function renderWorkspaceTabs() {
   workspaceTabsEl.innerHTML = "";
   const items = [
     ["data", "▦  Data"],
-    ...(isPostgres() ? [["sql", "›_  SQL"]] : []),
+    ...(hasSql() ? [["sql", "›_  SQL"]] : []),
     ["structure", "☷  Structure"],
   ];
   for (const [view, label] of items) {
@@ -1016,8 +1022,8 @@ function renderWorkspaceTabs() {
 }
 
 function openSqlConsole() {
-  if (!isPostgres()) {
-    toast("info", "The SQL console is available only for PostgreSQL.");
+  if (!hasSql()) {
+    toast("info", "The SQL console is available for PostgreSQL and Doris.");
     return;
   }
   state.sqlOpen = true;
@@ -1044,7 +1050,7 @@ function renderStatusBar() {
     statusEl.appendChild(s);
   }
   const total = sqlActive ? state.sqlResult?.rowCount : state.table?.page?.total;
-  const unit = sqlActive || isPostgres() ? plural(total, "row") : currentKind() === "mongodb" ? plural(total, "document") : plural(total, "key");
+  const unit = sqlActive || hasSql() ? plural(total, "row") : currentKind() === "mongodb" ? plural(total, "document") : plural(total, "key");
   if (typeof total === "number") statusEl.appendChild(el("span", "s", `${fmtInt(total)} ${unit}`));
   statusEl.appendChild(el("span", "s end", sqlActive ? "SQL console" : state.tableView === "structure" ? "Schema" : "Ready"));
 }
@@ -1441,10 +1447,20 @@ function buildGrid(columns, rows, opts = {}) {
 
 function renderTree() {
   treeEl.innerHTML = "";
+  if (isDoris() && state.catalogs.length) {
+    const select = el("select");
+    select.title = "Doris catalog";
+    select.style.cssText = "margin:6px; color:inherit; background:var(--oc-bg,#202020);";
+    for (const name of state.catalogs) select.add(new Option(name, name));
+    select.value = state.catalog;
+    select.disabled = !state.treeReady;
+    select.onchange = () => refreshTree(select.value);
+    treeEl.appendChild(select);
+  }
   const search = el("div", "search");
   const input = el("input");
   input.type = "text";
-  input.placeholder = "Search objects…";
+  input.placeholder = isDoris() ? "Search DBs & loaded objects…" : "Search objects…";
   input.value = state.filter;
   input.addEventListener("input", () => {
     state.filter = input.value;
@@ -1478,15 +1494,15 @@ function renderTreeList() {
   const filter = state.filter.trim().toLowerCase();
   const conn = state.conns.find((c) => c.id === state.connId);
   if (!state.conns.length) {
-    list.appendChild(el("div", "empty", "No connections. Add PostgreSQL, MongoDB, or Redis using the ⚙ button."));
+    list.appendChild(el("div", "empty", "No connections. Use ⚙ to add a database."));
     return;
   }
   if (conn) {
     const dbroot = el("div", "dbroot");
     const icon = el("span", "dbicon");
     icon.appendChild(dbLogo());
-    dbroot.append(icon, el("span", "online"), el("span", "dbname", conn.database || conn.name));
-    if (state.treeReady) dbroot.appendChild(el("span", "dbcount", currentKind() === "mongodb" ? `${state.schemas.length} ${plural(state.schemas.length, "database")}` : currentKind() === "redis" ? "keys" : `${state.schemas.length} ${plural(state.schemas.length, "schema")}`));
+    dbroot.append(icon, el("span", "online"), el("span", "dbname", isDoris() ? conn.name : conn.database || conn.name));
+    if (state.treeReady) dbroot.appendChild(el("span", "dbcount", isDoris() || currentKind() === "mongodb" ? `${state.schemas.length} ${plural(state.schemas.length, "database")}` : currentKind() === "redis" ? "keys" : `${state.schemas.length} ${plural(state.schemas.length, "schema")}`));
     list.appendChild(dbroot);
   }
   if (!state.treeReady) {
@@ -1501,22 +1517,24 @@ function renderTreeList() {
   for (const schema of state.schemas) {
     const schemaMatches = schema.name.toLowerCase().includes(filter);
     const tables = schema.tables.filter((t) => !filter || schemaMatches || t.name.toLowerCase().includes(filter));
-    if (!tables.length) continue;
-    shownTables += tables.length;
+    if (!tables.length && !(isDoris() && schemaMatches)) continue;
+    shownTables += tables.length || 1;
     const open = !!filter || state.expanded.has(schema.name);
     const block = el("div", "schema" + (open ? " open" : ""));
     const head = el("div", "head");
     head.appendChild(el("span", "chev", "▸"));
     head.appendChild(el("span", "schemaicon", "▱"));
     head.appendChild(el("span", null, schema.name));
-    head.appendChild(el("span", "count", `${tables.length}`));
+    head.appendChild(el("span", "count", schema.lazy ? "…" : `${tables.length}`));
     head.addEventListener("click", () => {
+      if (schema.lazy) return loadDorisTables(schema);
       if (state.expanded.has(schema.name)) state.expanded.delete(schema.name);
       else state.expanded.add(schema.name);
       renderTreeList();
     });
     block.appendChild(head);
     if (open) {
+      if (!tables.length) block.appendChild(el("div", "trow", schema.loading ? "Loading…" : schema.lazy ? "Click database to load" : "Empty database"));
       for (const t of tables) {
         const active = state.tab === "tree" && state.mode === "data" && state.table?.schema === schema.name && state.table?.name === t.name;
         const row = el("div", `trow${active ? " on" : ""}`);
@@ -1528,6 +1546,7 @@ function renderTreeList() {
         meta.textContent = t.approxRows !== null && t.approxRows >= 0 ? fmtCount(t.approxRows) : "";
         row.appendChild(meta);
         row.title = `${schema.name}.${t.name} — ${t.columns.length} ${plural(t.columns.length, "column")}${t.primaryKey ? `, PK: ${t.primaryKey}` : ", no PK"}`;
+        if (isDoris()) row.title = `${state.catalog}.${schema.name}.${t.name} · ${t.kind}`;
         row.addEventListener("click", () => openTable(schema.name, t.name));
         block.appendChild(row);
       }
@@ -1543,7 +1562,7 @@ const plural = (n, singular, pluralForm) => (n === 1 ? singular : pluralForm ?? 
 
 // ---------- column prefs ----------
 
-const colsKey = () => `${state.connId}:${pendingKeyFor(state.table)}`;
+const colsKey = () => `${state.connId}:${isDoris() ? `${state.catalog}:` : ""}${pendingKeyFor(state.table)}`;
 
 async function loadColsPrefs() {
   try {
@@ -1597,9 +1616,9 @@ function buildPager(page) {
   const next = el("button", "iconbtn", "›");
   const from = page.total === 0 ? 0 : page.offset + 1;
   const to = page.offset + page.rowCount;
-  pager.append(prev, el("span", null, `${fmtInt(from)}–${fmtInt(to)} / ${fmtInt(page.total)}`), next);
+  pager.append(prev, el("span", null, `${fmtInt(from)}–${fmtInt(to)}${page.total == null ? " +" : ` / ${fmtInt(page.total)}`}`), next);
   prev.disabled = page.offset <= 0;
-  next.disabled = page.offset + page.rowCount >= page.total;
+  next.disabled = page.total != null && page.offset + page.rowCount >= page.total;
   prev.title = "Previous page";
   next.title = "Next page";
   prev.addEventListener("click", () => reloadTable(page.offset - page.limit));
@@ -1676,6 +1695,10 @@ function renderData() {
   viewEl.appendChild(bar);
 
   if (page && t.filter) viewEl.appendChild(buildFilterBar(page, t.filter));
+  if (page?.previewError) {
+    viewEl.appendChild(el("div", "empty", `Preview failed: ${page.previewError}`));
+    return;
+  }
   if (!page) {
     const skel = el("div");
     renderSkeletons(skel, 8);
@@ -1735,7 +1758,8 @@ function renderData() {
   }
 
   const footer = el("div", "datafoot");
-  if (!page.pk) footer.appendChild(el("span", "notice", "No PK — read-only"));
+  if (isDoris()) footer.appendChild(el("span", "notice", "Doris · read-only"));
+  else if (!page.pk) footer.appendChild(el("span", "notice", "No PK — read-only"));
   else if (currentKind() === "redis") footer.appendChild(el("span", null, "Double-click a key to open Key Editor"));
   else if (currentKind() === "mongodb" && !hasMongoSnapshots(page)) footer.appendChild(el("span", "notice", "Canonical document snapshots unavailable — read-only"));
   else if (page.readOnly) footer.appendChild(el("span", "notice", `${DB_TYPES[currentKind()].label} · read-only`));
@@ -1749,6 +1773,48 @@ function findTableMeta(schema, name) {
   return state.schemas.find((item) => item.name === schema)?.tables.find((item) => item.name === name) ?? null;
 }
 
+function chatButton(label, text) {
+  const button = el("button", "iconbtn", label);
+  button.title = "Append to the chat draft for review";
+  button.onclick = async () => {
+    const draft = "\n" + text() + "\n";
+    if (draft.length > GUEST_COMPOSE_TEXT_MAX) return toast("info", "Too large for chat. Select fewer columns or limit the query.");
+    await host.compose({ text: draft, mode: "append" }).catch(error => toast("error", error.message));
+  };
+  return button;
+}
+
+const dorisName = name => "`" + name.replaceAll("`", "``") + "`";
+const dorisContext = () => isDoris() ? { catalog: state.catalog, schema: state.table?.schema } : {};
+
+function dorisStructure(info, t, meta) {
+  const name = dorisName(t.name);
+  const kind = meta.kind === "matview" ? "MATERIALIZED VIEW" : meta.kind.toUpperCase();
+  const actions = [["DDL", `SHOW CREATE ${kind} ${name}`]];
+  if (meta.kind === "table" && state.catalog === "internal") actions.push(["Partitions", `SHOW PARTITIONS FROM ${name}`]);
+  for (const [label, sql] of actions) {
+    const button = el("button", "iconbtn", label);
+    button.onclick = async () => {
+      try {
+        const body = { connection: state.connId, ...dorisContext(), sql, limit: 500 };
+        const r = await svc("POST", "/query", { body });
+        if (state.table !== t) return;
+        const text = label === "DDL" ? r.rows[0]?.[1] ?? "No DDL returned."
+          : [r.columns, ...r.rows].map(row => row.join("\t")).join("\n");
+        dialog({
+          title: `${t.name} · ${label}${r.truncated ? " (first 500)" : ""}`,
+          build: body => body.appendChild(plainPre(text)),
+          actions: [{ label: "Copy", onClick: () => host.writeClipboard(text) }, { label: "Close", value: null }],
+        });
+      } catch (error) { showBanner(error.message); }
+    };
+    info.appendChild(button);
+  }
+  info.appendChild(chatButton("Schema → chat", () =>
+    `Doris ${state.catalog}.${t.schema}.${t.name} (${kind})\n` +
+    meta.columns.map(c => `${c.name} ${c.type}${c.key ? " KEY" : ""}${c.nullable ? "" : " NOT NULL"}`).join("\n")));
+}
+
 function renderStructure() {
   viewEl.innerHTML = "";
   const t = state.table;
@@ -1758,7 +1824,8 @@ function renderStructure() {
   const info = el("div", "structure-meta");
   info.appendChild(el("span", "pill", meta.kind === "matview" ? "MATERIALIZED VIEW" : meta.kind.toUpperCase()));
   info.appendChild(el("span", null, `${meta.columns.length} ${plural(meta.columns.length, "column")}`));
-  info.appendChild(el("span", null, meta.primaryKey ? `PK: ${meta.primaryKey}` : "No primary key"));
+  if (isDoris()) dorisStructure(info, t, meta);
+  else info.appendChild(el("span", null, meta.primaryKey ? `PK: ${meta.primaryKey}` : "No primary key"));
   if (meta.approxRows !== null && meta.approxRows >= 0) info.appendChild(el("span", null, `≈ ${fmtCount(meta.approxRows)} ${plural(meta.approxRows, "row")}`));
   viewEl.appendChild(info);
 
@@ -1777,6 +1844,7 @@ function renderStructure() {
     row.appendChild(el("td", column.nullable ? "null" : "", column.nullable ? "YES" : "NO"));
     const key = el("td");
     if (column.pk) key.appendChild(el("span", "keypill", "PRIMARY KEY"));
+    if (column.key) key.appendChild(el("span", "keypill", "KEY"));
     row.appendChild(key);
     table.appendChild(row);
   }
@@ -1785,7 +1853,7 @@ function renderStructure() {
   const footer = el("div", "datafoot");
   footer.appendChild(el("span", null, `${t.schema}.${t.name}`));
   footer.appendChild(el("span", "spacer"));
-  footer.appendChild(el("span", null, currentKind() === "postgres" ? "pg_catalog metadata" : currentKind() === "mongodb" ? "Fields from the current document page" : "Redis metadata"));
+  footer.appendChild(el("span", null, isDoris() ? "Distribution and key model in DDL" : currentKind() === "postgres" ? "pg_catalog metadata" : currentKind() === "mongodb" ? "Fields from the current document page" : "Redis metadata"));
   viewEl.appendChild(footer);
 }
 
@@ -1797,14 +1865,14 @@ function renderWelcome() {
   welcome.appendChild(logo);
   welcome.appendChild(el("h2", null, state.conns.length ? "Select an object in Explorer" : "Add a connection"));
   welcome.appendChild(el("p", null, state.conns.length
-    ? isPostgres()
+    ? hasSql()
       ? "Open a table on the left or create an SQL console. The tree stays in place when you switch between objects."
       : currentKind() === "mongodb"
         ? "Select a collection to browse and edit documents. Double-click a field, or use the document inspector for Form and canonical JSON editing."
         : "Open keys on the left to browse Redis keys. Double-click a key to edit its value, entries, TTL, or lifecycle."
-    : "Use a separate DSN for each PostgreSQL, MongoDB, or Redis connection."));
+    : "Add Apache Doris, PostgreSQL, MongoDB or Redis using a connection URL."));
   const actions = el("div", "welcome-actions");
-  if (!state.conns.length || isPostgres()) {
+  if (!state.conns.length || hasSql()) {
     const primary = el("button", "btn primary", state.conns.length ? "New SQL console" : "Add connection");
     primary.addEventListener("click", () => state.conns.length ? openSqlConsole() : connectionsDialog());
     actions.appendChild(primary);
@@ -2102,7 +2170,9 @@ function renderSql() {
   box.style.position = "relative";
 
   const chips = el("div", "chips");
-  for (const [label, tpl] of SQL_TEMPLATES) {
+  const templates = isDoris() ? SQL_TEMPLATES.slice(0, 3) : SQL_TEMPLATES;
+  if (isDoris() && state.table) templates.unshift(["Preview", `SELECT * FROM ${dorisName(state.table.schema)}.${dorisName(state.table.name)} LIMIT 100`]);
+  for (const [label, tpl] of templates) {
     const b = el("button", null, label);
     b.title = "Insert template";
     b.addEventListener("click", () => insertTemplate(tpl));
@@ -2114,6 +2184,7 @@ function renderSql() {
   const textarea = document.createElement("textarea");
   textarea.placeholder = "SELECT * FROM … LIMIT 10;\n\nSELECT/WITH/EXPLAIN are read-only.\nOther statements require confirmation.";
   textarea.value = state.sql;
+  if (isDoris()) textarea.placeholder = "Read-only · SELECT, WITH, SHOW, DESC, EXPLAIN\nOne statement · up to 200 rows";
   textarea.spellcheck = false;
   const sync = () => {
     pre.innerHTML = highlightSql(textarea.value) + "\n";
@@ -2146,10 +2217,11 @@ function renderSql() {
   run.addEventListener("click", () => runSql());
   run.disabled = state.sqlBusy;
   const explain = el("button", "btn", "Explain");
-  explain.title = "EXPLAIN ANALYZE for a SELECT query";
+  explain.title = isDoris() ? "EXPLAIN for a SELECT query" : "EXPLAIN ANALYZE for a SELECT query";
   explain.disabled = state.sqlBusy;
   explain.addEventListener("click", () => runExplain());
   bar.append(run, explain, el("span", "sqlmeta", state.sqlBusy ? "Running…" : "Ctrl/⌘+Enter"));
+  if (isDoris()) bar.appendChild(el("span", "sqlmeta", [state.catalog, state.table?.schema || (state.catalog === "internal" && currentConnection()?.database)].filter(Boolean).join(".")));
   box.append(bar, chips, editor);
 
   const result = el("div");
@@ -2277,6 +2349,7 @@ function renderSqlResult() {
   meta.textContent = r.command === "SELECT" || r.rows.length
     ? `${fmtInt(r.rowCount)} ${plural(r.rowCount, "row")} · ${r.ms} ms`
     : `Done: ${r.command || "OK"} · ${fmtInt(r.rowCount)} ${plural(r.rowCount, "row")} affected · ${r.ms} ms`;
+  if (r.truncated) meta.textContent += " · truncated";
   result.appendChild(meta);
 
   const isPlan = r.columns.length === 1 && /QUERY PLAN/i.test(r.columns[0]);
@@ -2311,6 +2384,7 @@ function renderSqlResult() {
     download("result.csv", [r.columns.map(q).join(","), ...r.rows.map((row) => row.map(q).join(","))].join("\n"), "text/csv");
   });
   bar.append(el("span", "spacer"), copy, dl);
+  if (isDoris()) bar.appendChild(chatButton("Results → chat", () => JSON.stringify({ columns: r.columns, rows: r.rows, truncated: r.truncated })));
   holder.appendChild(bar);
 
   if (state.sqlViewMode === "json") {
@@ -2372,16 +2446,27 @@ async function loadConnections() {
   if (!state.conns.some((c) => c.id === state.connId)) state.connId = state.conns[0]?.id ?? null;
 }
 
+function invalidateSql() {
+  state.sqlRunId += 1;
+  state.sqlBusy = false;
+  state.sqlResult = null;
+}
+
+function activateTable(table) {
+  if (isDoris() && state.table?.schema !== table?.schema) invalidateSql();
+  state.table = table;
+}
+
 function resetWorkspace() {
+  state.catalog = "";
+  state.catalogs = [];
   state.openTables = [];
   state.table = null;
   state.tab = "tree";
   state.mode = "tree";
   state.tableView = "data";
   state.sqlOpen = false;
-  state.sqlRunId += 1;
-  state.sqlBusy = false;
-  state.sqlResult = null;
+  invalidateSql();
   clearPending();
 }
 
@@ -2407,30 +2492,76 @@ async function selectConnection(id) {
   render();
 }
 
-async function refreshTree() {
-  if (!state.connId) return;
+async function refreshTree(catalog = state.catalog) {
+  if (!state.connId || !state.treeReady) return;
+  const connection = state.connId;
   state.treeReady = false;
   renderTree();
   try {
-    await loadTree();
-    render();
+    await loadTree(catalog);
+    if (state.connId === connection) render();
   } catch (error) {
+    if (state.connId !== connection) return;
     showBanner(error.message);
     renderTree();
   }
 }
 
-async function loadTree() {
+async function loadDorisTables(schema) {
+  if (schema.loading) return;
+  schema.loading = true;
+  state.expanded.add(schema.name);
+  renderTreeList();
+  try {
+    const query = { connection: state.connId, catalog: state.catalog, schema: schema.name };
+    const data = await svc("GET", "/doris/tables", { query });
+    schema.tables = data.tables;
+    schema.lazy = false;
+    for (const t of schema.tables) {
+      const tab = state.openTables.find(item => item.schema === schema.name && item.name === t.name);
+      if (tab?.page) t.columns = tab.page.columnMeta;
+    }
+  } catch (error) {
+    if (state.schemas.includes(schema)) showBanner(error.message);
+  } finally {
+    schema.loading = false;
+    if (state.schemas.includes(schema)) renderTreeList();
+  }
+}
+
+async function loadTree(catalog = state.catalog) {
   if (!state.connId) {
     state.treeReady = true;
     return;
   }
   const connection = state.connId;
   try {
-    const data = await svc("GET", "/introspect", { query: { connection } });
-    if (state.connId !== connection) return;
+    const previousCatalog = state.catalog;
+    const data = await svc("GET", "/introspect", { query: { connection, catalog } });
+    if (state.connId !== connection || state.catalog !== previousCatalog) return;
+    // Commit a catalog switch only once introspection succeeds. A failed
+    // switch must leave the old selector, tabs and query context usable.
+    const switching = isDoris() && previousCatalog && previousCatalog !== data.catalog;
+    if (switching) {
+      resetWorkspace();
+      state.expanded.clear();
+      state.filter = "";
+    }
     state.schemas = data.schemas ?? [];
     state.treeReady = true;
+    if (isDoris()) {
+      state.catalogs = data.catalogs;
+      state.catalog = data.catalog;
+      if (switching) render();
+      const preferred = data.catalog === "internal" ? currentConnection().database : "";
+      for (const schema of state.schemas) {
+        if (schema.name === preferred || state.expanded.has(schema.name) || state.openTables.some(t => t.schema === schema.name)) {
+          await loadDorisTables(schema);
+          if (connection !== state.connId || data.catalog !== state.catalog) return;
+        }
+      }
+      return;
+    }
     if (!state.expanded.size) {
       const preferred = state.schemas.find((s) => s.name === "public") ?? state.schemas[0];
       if (preferred) state.expanded.add(preferred.name);
@@ -2479,7 +2610,7 @@ async function openTable(schema, name) {
     next = { schema, name, page: null, filter: null };
     state.openTables.push(next);
   }
-  state.table = next;
+  activateTable(next);
   state.tab = "tree";
   state.mode = "data";
   state.tableView = "data";
@@ -2498,7 +2629,7 @@ async function closeTableTab(table) {
   state.openTables.splice(index, 1);
   let selectedTable = null;
   if (current) {
-    state.table = state.openTables[Math.min(index, state.openTables.length - 1)] ?? null;
+    activateTable(state.openTables[Math.min(index, state.openTables.length - 1)] ?? null);
     selectedTable = state.table;
     state.mode = state.table ? "data" : "tree";
     state.tableView = "data";
@@ -2527,13 +2658,14 @@ async function reloadTable(offset = 0, order, { target = state.table, preservePe
     schema: t.schema,
     table: t.name,
     offset: String(offset),
+    catalog: state.catalog,
     limit: "100",
   };
   if (order) {
     query.order = order;
     if (previous && previous.order === order) query.desc = previous.desc ? "0" : "1";
     else query.desc = "0";
-  } else if (previous) {
+  } else if (previous && !previous.previewError) {
     query.order = previous.order;
     query.desc = previous.desc ? "1" : "0";
   }
@@ -2548,8 +2680,15 @@ async function reloadTable(offset = 0, order, { target = state.table, preservePe
   try {
     const page = await svc("GET", "/table", { query });
     if (t.requestId !== requestId || state.connId !== connection || !state.openTables.includes(t)) return true;
+    if (order && page.previewError && previous && !previous.previewError) {
+      throw new Error(`Sort failed: ${page.previewError}`);
+    }
     t.loading = false;
     t.page = page;
+    if (isDoris()) {
+      const meta = findTableMeta(t.schema, t.name);
+      if (meta) meta.columns = page.columnMeta;
+    }
     if (currentKind() === "mongodb") {
       const meta = findTableMeta(t.schema, t.name);
       if (meta) {
@@ -2562,7 +2701,7 @@ async function reloadTable(offset = 0, order, { target = state.table, preservePe
     t.loading = false;
     failure = error.message;
   }
-  if (state.table === t && state.mode === "data") {
+  if (state.table === t && state.mode === "data" && state.tab === "tree") {
     render();
     if (failure) showBanner(failure);
   }
@@ -2575,7 +2714,7 @@ async function runSql() {
   const connection = state.connId;
   const table = state.table;
   const runId = ++state.sqlRunId;
-  const readOnly = /^(select|with|explain|table|show|values)\b/i.test(sql);
+  const readOnly = isDoris() || /^(select|with|explain|table|show|values)\b/i.test(sql);
   state.sqlBusy = true;
   if (viewEl._run) viewEl._run.disabled = true;
   if (viewEl._explain) viewEl._explain.disabled = true;
@@ -2584,8 +2723,10 @@ async function runSql() {
       const ok = await confirmDialog(`Run this change?\n\n${sql.slice(0, 200)}${sql.length > 200 ? "…" : ""}`);
       if (!ok || runId !== state.sqlRunId || connection !== state.connId) return;
     }
+    state.sqlResult = null;
+    renderSqlResult();
     const result = readOnly
-      ? await svc("POST", "/query", { body: { connection, sql, limit: 200 } })
+      ? await svc("POST", "/query", { body: { connection, ...dorisContext(), sql, limit: 200 } })
       : await svc("POST", "/execute", { body: { connection, sql } });
     if (runId !== state.sqlRunId || connection !== state.connId) return;
     state.sqlResult = result;
@@ -2611,6 +2752,8 @@ async function runSql() {
 async function runExplain() {
   const sql = state.sql.trim().replace(/;+\s*$/, "");
   if (!sql || state.sqlBusy) return;
+  state.sqlResult = null;
+  renderSqlResult();
   if (!/^(select|with)\b/i.test(sql)) {
     toast("info", "Explain is available for SELECT queries.");
     return;
@@ -2622,7 +2765,7 @@ async function runExplain() {
   if (viewEl._explain) viewEl._explain.disabled = true;
   try {
     const result = await svc("POST", "/query", {
-      body: { connection, sql: `explain analyze ${sql}`, limit: 200 },
+      body: { connection, ...dorisContext(), sql: isDoris() ? `EXPLAIN ${sql}` : `explain analyze ${sql}`, limit: 200 },
     });
     if (runId !== state.sqlRunId || connection !== state.connId) return;
     state.sqlResult = result;
@@ -3992,7 +4135,7 @@ async function connectionsDialog() {
       nameLabel.appendChild(nameInput);
       const dsnLabel = el("label", "fld", "DSN");
       const dsnInput = el("input");
-      dsnInput.type = "text";
+      dsnInput.type = "password";
       dsnInput.spellcheck = false;
       dsnLabel.appendChild(dsnInput);
       const add = el("button", "btn primary", "Test and add");
@@ -4002,6 +4145,7 @@ async function connectionsDialog() {
       const paint = () => {
         const type = DB_TYPES[selectedKind];
         heading.textContent = type.label;
+        note.textContent = selectedKind === "doris" ? "Use a SELECT-only account. FE port 9030. DSNs are saved locally in plain text. Append ?ssl=true for TLS." : "The connection will be tested before saving.";
         dsnInput.placeholder = type.placeholder;
         for (const button of tabs.children) {
           const active = button.dataset.kind === selectedKind;

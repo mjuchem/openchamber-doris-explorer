@@ -1,3 +1,18 @@
 node_modules/
+dist/
 .DS_Store
 *.log
+
+# Local connection settings, SQL history and certificates
+.env
+.env.*
+!.env.example
+connections.json
+history.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.sql.gz
+*.dump
+__pycache__/
